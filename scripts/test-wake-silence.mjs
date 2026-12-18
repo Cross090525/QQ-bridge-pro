@@ -6,6 +6,26 @@ import { UsageQuotas } from '../src/core/usage-quotas.mjs';
 import { bridgeHarness } from './audit-bridge-harness.mjs';
 const KEY = 'group:456';
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+test('an early wake preserves the original finite timer', async t => {
+  const { h, st } = await fixture(t); h.setReady(true);
+  const deadline = new Date(Date.now() + 60000).toISOString();
+  Object.assign(st.wakeConfig, { infinite: false, sleepUntil: deadline });
+  h.setupSleepTimerV2(KEY);
+  h.scheduleWakeV2(KEY, 'observation');
+  assert.ok(st.sleepTimer);
+  await h.sendWakePromptV2(KEY, 'admin');
+  assert.equal(st.wakeConfig.sleepUntil, deadline);
+  assert.ok(st.sleepTimer);
+  assert.equal(h.calls.prompts.length, 1);
+});
+
+test('overlapping timeout callbacks consume the same deadline once', async t => {
+  const { h, st } = await fixture(t); h.setReady(true);
+  Object.assign(st.wakeConfig, { infinite: false, sleepUntil: new Date(Date.now() - 1000).toISOString() });
+  await Promise.all([h.sendWakePromptV2(KEY, 'timeout'), h.sendWakePromptV2(KEY, 'timeout')]);
+  assert.equal(h.calls.prompts.length, 1);
+  assert.equal(st.wakeConfig.sleepUntil, null);
+});
 async function fixture(t, quotas = false) {
   const h = await bridgeHarness({ config: { dualMode: { enabled: true }, allow: { groups: ['456'] },
     quotas: { enabled: quotas, rules: [{ id: 'wake', resource: 'model.wake', scope: 'global', limit: 1, windowMinutes: 60 }] },

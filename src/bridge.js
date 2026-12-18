@@ -9217,7 +9217,7 @@ async function main() {
     const tr = wc.triggers;
     // 掉垃圾数据只留有效 QQ 号，避免“null”/对象等脏值被当成可唤醒条件绕过防永眠。
     tr.speakerIds = normalizeSpeakerIdsV2(tr.speakerIds);
-    const timed = !wc.infinite && wc.sleepUntil && Number.isFinite(Date.parse(wc.sleepUntil)) && Date.parse(wc.sleepUntil) > Date.now();
+    const timed = !wc.infinite && wc.sleepUntil && Number.isFinite(Date.parse(wc.sleepUntil));
     const wakeable = wc.mode === 'active' || tr.anyMessage || tr.atMention || tr.nameMention || tr.poke ||
       (Array.isArray(tr.keywords) && tr.keywords.length > 0) || tr.question || Number(tr.probability) > 0 ||
       tr.speakerIds.length > 0 || timed;
@@ -11080,6 +11080,10 @@ async function main() {
       return;
     }
     const st = getSocialV2State(key);
+    const timerConfig = reason === 'timeout' ? st.wakeConfig : null;
+    const deadline = timerConfig?.sleepUntil;
+    const ownsDeadline = () => socialV2.conversations.get(key) === st && st.wakeConfig === timerConfig;
+    if (timerConfig && (timerConfig.infinite || !Number.isFinite(Date.parse(deadline)) || Date.parse(deadline) > Date.now())) return;
     if (st.pendingWakeTimer && isPassiveObservationV2(st.pendingWakeReason) && !isPassiveObservationV2(reason)) {
       clearTimeout(st.pendingWakeTimer); st.pendingWakeTimer = null;
       st.pendingWakeReason = null; st.pendingWakeAt = null;
@@ -11134,14 +11138,15 @@ async function main() {
     const wakeTime = Date.now();
     st.wakeTimes.push(wakeTime);
     if (st.wakeTimes.length > 200) st.wakeTimes = st.wakeTimes.slice(-200);
-    // 无论提前唤醒还是超时唤醒，都清理有限潜水定时器与 sleepUntil，避免状态残留/重复唤醒
-    const prevSleepUntil = st.wakeConfig.sleepUntil;
-    const hadFiniteSleep = !st.wakeConfig.infinite && !!prevSleepUntil && Number.isFinite(Date.parse(prevSleepUntil));
-    if (st.sleepTimer) {
+    if (timerConfig) {
+      if (!ownsDeadline() || timerConfig.sleepUntil !== deadline) {
+        replayPendingWakeReasonsV2(key);
+        return;
+      }
       clearTimeout(st.sleepTimer);
       st.sleepTimer = null;
+      timerConfig.sleepUntil = null;
     }
-    st.wakeConfig.sleepUntil = null;
     st.wakeConfig.lastWakeAt = wakeTime;
     st.wakeConfig.wakeCount = (st.wakeConfig.wakeCount || 0) + 1;
     st.lastWakeReason = reason;
@@ -11153,18 +11158,16 @@ async function main() {
       if (idx >= 0) st.wakeTimes.splice(idx, 1);
       saveSocialV2State();
     };
+    const restoreFiniteSleep = () => {
+      if (!timerConfig || !ownsDeadline() || timerConfig.sleepUntil !== null) return;
+      timerConfig.sleepUntil = deadline;
+      saveSocialV2State();
+      setupSleepTimerV2(key, { retryDelayMs: 30000 });
+    };
     try {
       pendingWakeKeys.add(key);
       armPendingWakeLease(key);
       const result = await deliverPrompt(key, promptText, { wakeReason: reason });
-      const restoreFiniteSleep = () => {
-        if (hadFiniteSleep) {
-          st.wakeConfig.sleepUntil = prevSleepUntil;
-          st.wakeConfig.infinite = false;
-          saveSocialV2State();
-          setupSleepTimerV2(key);
-        }
-      };
       if (result && result.ok === false) {
         pendingWakeKeys.delete(key);
         disarmPendingWakeLease(key);
@@ -11180,12 +11183,7 @@ async function main() {
       pendingWakeKeys.delete(key);
       disarmPendingWakeLease(key);
       rollbackWakeTime();
-      if (hadFiniteSleep) {
-        st.wakeConfig.sleepUntil = prevSleepUntil;
-        st.wakeConfig.infinite = false;
-        saveSocialV2State();
-        setupSleepTimerV2(key);
-      }
+      restoreFiniteSleep();
       log(`[reserved2] 唤醒投递失败 ${key}: ${error?.message ?? error}`);
     }
   }
@@ -11326,10 +11324,6 @@ async function main() {
       return;
     }
     cancelReplyCheckV2(key); // 真实唤醒已接管，取消普通回复检查，避免 30s 后再补一刀
-    if (st.sleepTimer) {
-      clearTimeout(st.sleepTimer);
-      st.sleepTimer = null;
-    }
     st.pendingWakeReason = reason;
     let batchMs = reason === 'observation' || reason === 'mediaReady' ? 3000 : Math.max(1000, Number(st.wakeConfig?.batchWindowMs) || 8000);
     const interval = cfg.socialV2?.workingMemory?.observationIntervalMs ?? 60000;
@@ -11399,7 +11393,7 @@ async function main() {
     return { reason: item.reason, action: 'skipped' };
   }
 
-  function setupSleepTimerV2(key) {
+  function setupSleepTimerV2(key, { retryDelayMs = 0 } = {}) {
     if (modeFor(key) !== 'reserved2') return;
     if (cfg.socialV2?.enabled === false) return;
     if (!isSessionAllowedInCurrentMode(key)) return;
@@ -11414,7 +11408,8 @@ async function main() {
     if (!wc || wc.infinite || !wc.sleepUntil) return;
     const until = Date.parse(wc.sleepUntil);
     if (!Number.isFinite(until)) return;
-    const delay = until - Date.now();
+    const delay = Math.max(retryDelayMs, until - Date.now());
+    const stillCurrent = () => socialV2.conversations.get(key) === st && st.wakeConfig === wc && Date.parse(wc.sleepUntil) === until;
     if (delay <= 0) {
       void sendWakePromptV2(key, 'timeout').catch((error) => log(`[reserved2] 睡眠到期唤醒异常 ${key}:`, error?.message ?? error));
       return;
@@ -11425,6 +11420,7 @@ async function main() {
     const MAX_TIMEOUT_MS = 100009;
     if (delay > MAX_TIMEOUT_MS) {
       st.sleepTimer = setTimeout(() => {
+        if (!stillCurrent()) return;
         st.sleepTimer = null;
         setupSleepTimerV2(key);
       }, MAX_TIMEOUT_MS);
@@ -11433,8 +11429,9 @@ async function main() {
       return;
     }
     st.sleepTimer = setTimeout(() => {
+      if (!stillCurrent()) return;
       st.sleepTimer = null;
-      void sendWakePromptV2(key, 'timeout').catch((error) => log(`[reserved2] 睡眠到期唤醒异常 ${key}:`, error?.message ?? error));
+      setupSleepTimerV2(key);
     }, delay);
     st.sleepTimer.unref?.();
     log(`[reserved2] 设置有限潜水定时器 ${key}，剩余 ${Math.round(delay / 1000)}s`);
@@ -12315,9 +12312,10 @@ async function main() {
                     log(`[reserved2] ${key} 未设置唤醒条件，发送提醒 (${currentMiss}/${maxReminders})`);
                   } else {
                     const st = getSocialV2State(key);
-                    st.wakeConfig = defaultWakeConfigV2();
+                    if (st.wakeConfig.infinite || !Number.isFinite(Date.parse(st.wakeConfig.sleepUntil))) st.wakeConfig = defaultWakeConfigV2();
+                    else st.wakeConfig.noActionCount = 0;
                     saveSocialV2State();
-                    log(`[reserved2] ${key} 连续未设置唤醒条件，已重置为默认唤醒配置`);
+                    log(`[reserved2] ${key} 连续未设置唤醒条件，保留有效定时或恢复默认配置`);
                   }
                 }
               }
