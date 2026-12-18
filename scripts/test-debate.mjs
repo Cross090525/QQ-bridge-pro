@@ -264,7 +264,7 @@ test('analysis cancellation stops and archives the isolated DSH session', async 
   const analyzer = new DshDebateAnalyzer({ api, cwd: '/fixture' });
   const work = analyzer.analyze({ externalWorker: true, topic: '电池', targetId: '234' }, [{ id: 1, text: '电池' }], { signal: controller.signal });
   await prompted; controller.abort();
-  await assert.rejects(work, /事件流已结束/);
+  await assert.rejects(work, { name: 'AbortError' });
   assert.equal(stopped, true); assert.equal(archived, true);
 });
 
@@ -293,6 +293,8 @@ test('DSH adapter uses a separate tool-free preset, parses drafts and archives i
   assert.equal(calls[0].agentPreset, 'qq-debate');
   assert.ok(!JSON.stringify(calls).includes('not-for-model'));
   assert.ok(calls.some(c => c[0] === 'archive'));
+  endReason = { kind: 'aborted' };
+  await assert.rejects(analyzer.analyze({ externalWorker: true, topic: '电池', targetId: '234' }, [{ id: 1, text: '电池' }]), { code: 'DEBATE_ANALYSIS_INTERRUPTED' });
   endReason = { kind: 'error' };
   await assert.rejects(analyzer.analyze({ externalWorker: true, topic: '电池', targetId: '234' }, [{ id: 1, text: '电池' }]), /正常完成/);
   api.agentPresets.list = async () => ok({ presets: [{ id: 'standard' }] });

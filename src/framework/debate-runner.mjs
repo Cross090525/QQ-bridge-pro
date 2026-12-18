@@ -1,14 +1,29 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 
-// One server-issued batch, one analysis, one exact submission. Safe to test without a model or QQ.
+// Retry only the tool-free analyzer, before submitting a draft.
 export async function processDebateBatch({ client, analyzer, workerId, signal, previousResponses = [], onBatch = () => {} }) {
   const { batch, task } = await client.batch(workerId);
   signal?.throwIfAborted();
   if (!batch) return { idle: true };
   onBatch(batch);
-  const draft = await analyzer.analyze(task, batch.messages, { signal, previousResponses: batch.recentResponses || previousResponses,
-    context: batch.context, debateState: batch.debateState, hasMore: batch.hasMore });
+  const analyzeOptions = { signal, previousResponses: batch.recentResponses || previousResponses,
+    context: batch.context, debateState: batch.debateState, hasMore: batch.hasMore };
+  let draft;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      draft = await analyzer.analyze(task, batch.messages, analyzeOptions);
+      break;
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (error?.code !== 'DEBATE_ANALYSIS_INTERRUPTED' || attempt >= 2) throw error;
+      await delay(500 * 2 ** attempt, undefined, { signal });
+      const { task: current } = await client.task();
+      signal?.throwIfAborted();
+      if (current.revision !== batch.taskRevision) throw Object.assign(Error('任务授权已变化'), { statusCode: 403 });
+      if (current.lastEventId !== batch.eventVersion || current.contextVersion !== batch.contextVersion) return { stale: true };
+    }
+  }
   signal?.throwIfAborted();
   const { task: current } = await client.task();
   signal?.throwIfAborted();

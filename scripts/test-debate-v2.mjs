@@ -140,6 +140,33 @@ test('cancellation while checking task freshness never submits an already-comput
   await assert.rejects(work, /abort/i); assert.equal(submissions, 0);
 });
 
+test('a recoverable analyzer abort retries the same batch and commits one healthy skip', async () => {
+  const tasks = new DebateTasks({ assertGroup: () => 'policy', send: () => assert.fail('skip must not send') });
+  const task = tasks.get(tasks.create(input()).task.id); tasks.ingest(KEY, event(1));
+  const client = facade(tasks, task), stop = new AbortController();
+  let attempts = 0;
+  await runDebateWorker({ client, signal: stop.signal, analyzer: { analyze: async (_task, messages) => {
+    assert.deepEqual(messages.map(message => message.id), [1]);
+    if (++attempts === 1) throw Object.assign(Error('analysis interrupted'), { code: 'DEBATE_ANALYSIS_INTERRUPTED' });
+    return { text: '', analysis: '证据不足以反驳', verdict: 'skip', evidenceIds: [1] };
+  } }, onResult: () => stop.abort() });
+  assert.equal(attempts, 2);
+  assert.equal(task.drafts.size, 1);
+  assert.equal(task.processedThrough, 1);
+});
+
+test('a repeatedly interrupted analyzer has a finite retry budget and does not submit', async () => {
+  const tasks = new DebateTasks({ assertGroup: () => 'policy' });
+  const task = tasks.get(tasks.create(input()).task.id); tasks.ingest(KEY, event(1));
+  let attempts = 0;
+  await assert.rejects(runDebateWorker({ client: facade(tasks, task), analyzer: { analyze: async () => {
+    attempts++;
+    throw Object.assign(Error('analysis interrupted'), { code: 'DEBATE_ANALYSIS_INTERRUPTED' });
+  } } }), { code: 'DEBATE_ANALYSIS_INTERRUPTED' });
+  assert.equal(attempts, 3);
+  assert.equal(task.drafts.size, 0);
+});
+
 test('stopping the standard worker releases its lease before a queued automatic send executes', async () => {
   let entered, release, sends = 0;
   const tasks = new DebateTasks({ assertGroup: () => 'policy', send: async (_key, _text, check) => {
