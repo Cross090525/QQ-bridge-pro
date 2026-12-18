@@ -55,6 +55,7 @@ config.json
 # 判断依据：① 原 .gitignore 已列出的同义文件；② privacy-scan 实测命中真实路径的文件；
 # ③ 安全审计/发布计划这类"写了怎么绕过"的内部文档。
 docs/audits/
+/docs/incidents/
 docs/design/
 docs/legacy/
 docs/research/
