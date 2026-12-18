@@ -26,6 +26,50 @@ test('overlapping timeout callbacks consume the same deadline once', async t => 
   assert.equal(h.calls.prompts.length, 1);
   assert.equal(st.wakeConfig.sleepUntil, null);
 });
+
+test('repeated content risk outcomes preserve unread messages and finite reminders and defer automatic wakes', async t => {
+  const { h, st } = await fixture(t);
+  h.appendSocialV2Message(KEY, '测试成员', '测试输入', '测试输入', false, false, '100');
+  const deadline = new Date(Date.now() - 1000).toISOString();
+  Object.assign(st.wakeConfig, { infinite: false, sleepUntil: deadline, noActionCount: 2 });
+  await h.sendWakePromptV2(KEY, 'admin');
+  const sessionId = h.calls.prompts.at(-1).sessionId;
+  let complete;
+  const streamed = new Promise(resolve => { complete = resolve; });
+  h.api.events.mux = async function* () {
+    for (let turn = 1; turn <= 6; turn++) {
+      yield { payload: { type: 'session/event', sessionId, event: { type: 'turn/start', data: { turn } } } };
+      yield { payload: { type: 'session/event', sessionId, event: { type: 'turn/end', data: { turn,
+        reason: { kind: 'error', error: { code: 'INVALID_REQUEST', message: 'Content Exists Risk [synthetic-private-detail]' } },
+      } } } };
+    }
+    complete();
+    await new Promise(() => {});
+  };
+  void h.pumpMux();
+  await streamed;
+  assert.equal(st.contentRisk.count, 6);
+  assert.equal(st.contentRisk.until - st.contentRisk.at, 300000);
+  assert.equal(st.unread.length, 1);
+  assert.equal(st.wakeConfig.noActionCount, 2);
+  assert.equal(st.wakeConfig.sleepUntil, deadline);
+  assert.equal(h.calls.prompts.length, 1);
+  assert.equal(h.calls.sent.length, 0);
+  assert.equal(h.calls.http.length, 0);
+  await h.sendWakePromptV2(KEY, 'timeout');
+  assert.ok(st.sleepTimer);
+  assert.equal(st.wakeConfig.sleepUntil, deadline);
+  h.scheduleWakeV2(KEY, 'atMention');
+  assert.ok(st.pendingWakeAt >= st.contentRisk.until);
+  const server = h.startConsoleServer(); if (!server.listening) await new Promise(resolve => server.once('listening', resolve));
+  t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
+  const url = `http://127.0.0.1:${server.address().port}/api/socialV2/state?key=${KEY}`;
+  const admin = await (await fetch(url, { headers: { 'x-console-token': 'fixture-console-token' } })).json();
+  assert.deepEqual(Object.keys(admin.contentRisk).sort(), ['at', 'count', 'turn', 'until']);
+  const agent = await (await fetch(url, { headers: { 'x-console-token': 'fixture-console-token', 'x-agent-token': st.agentToken } })).json();
+  assert.ok(!Object.hasOwn(agent, 'contentRisk'));
+  assert.equal(h.calls.prompts.length, 1);
+});
 async function fixture(t, quotas = false) {
   const h = await bridgeHarness({ config: { dualMode: { enabled: true }, allow: { groups: ['456'] },
     quotas: { enabled: quotas, rules: [{ id: 'wake', resource: 'model.wake', scope: 'global', limit: 1, windowMinutes: 60 }] },

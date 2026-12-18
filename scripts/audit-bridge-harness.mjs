@@ -152,7 +152,7 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     getSocialV2State, appendSocialV2Message, recordSentMessagesV2,
     buildWakePromptV2, buildWakeSnapshotV2, sendWakePromptV2, socialV2,
     DshDebateAnalyzer, refreshMode, modeAllowed, modeFor, ownerAgentToken, ownerAgentTokens, sessionPolicy, reconcileSessionPolicies, trackTurnEvent, replayPendingWakeReasonsV2,
-    collectors, setupSleepTimerV2,
+    collectors, setupSleepTimerV2, pumpMux,
     workingMemory, taskMemory, memoryConsolidation, workingEnabled, prepareObservationV2, observationJobs, scheduleWakeV2, usageQuotas,
     contentSources, contentServices, frameworkMedia, frameworkScope, extensionPermissions, memoryProviders, debateTasks, debateRequests, debateWorkers,
     getInitialPrompt, setInitialPrompt, loadInitialPrompts, formatInitialPromptV2,

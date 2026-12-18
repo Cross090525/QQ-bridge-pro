@@ -4097,6 +4097,11 @@ function formatWakeStatus(r) {
   } else if (r.pendingWakeAt) {
     lines.push(`<div><b>待执行批次：</b>${esc(r.pendingWakeReason || '')} · ${esc(new Date(r.pendingWakeAt).toLocaleString())}</div>`);
   }
+  if (r.contentRisk) {
+    const risk = r.contentRisk;
+    const until = risk.until > Date.now() ? ` · 自动唤醒延后至 ${esc(new Date(risk.until).toLocaleString())}` : '';
+    lines.push(`<div><b>模型内容拒绝</b> · 连续 ${esc(risk.count)} 次 · 回合 ${esc(risk.turn)}${until}</div>`);
+  }
   const tr = wc.triggers || {};
   const conds = [];
   if (tr.atMention) conds.push('@');

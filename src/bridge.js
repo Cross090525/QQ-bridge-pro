@@ -5788,6 +5788,7 @@ async function main() {
             lastAiReplyAt: st.lastAiReplyAt,
             busyReason: isConversationBusyV2(key, st) || st.wakeQuotaWaiting ? busyReasonV2(key, st) : null,
             wakeQuotaWait: st.wakeQuotaWait ?? null,
+            ...(!req.headers['x-agent-token'] && { contentRisk: contentRiskStatusV2(st) }),
             pendingWakeAt: st.pendingWakeAt ?? null,
             pendingWakeReason: st.pendingWakeReason ?? null
           });
@@ -6124,6 +6125,7 @@ async function main() {
               lastAiReplyAt: st.lastAiReplyAt,
               noActionCount: st.wakeConfig.noActionCount || 0,
               wakeQuotaWait: st.wakeQuotaWait ?? null,
+              contentRisk: contentRiskStatusV2(st),
               pendingWakeAt: st.pendingWakeAt ?? null,
               pendingWakeReason: st.pendingWakeReason ?? null
             });
@@ -6167,7 +6169,7 @@ async function main() {
           // 等一个可能卡几十秒的模型回合），但必须挂 catch。裸调用一旦 reject 就是
           // unhandledRejection：Node 会打警告甚至按配置退出进程，而 HTTP 那边已经回了 {ok:true}，
           // 表面上"唤醒成功"，实际上谁也不知道它失败了。
-          void sendWakePromptV2(key, effectiveReason, { bypassRateLimit }).catch((error) => log(`[reserved2] 手动唤醒异常 ${key}:`, error?.message ?? error));
+          void sendWakePromptV2(key, effectiveReason, { bypassRateLimit, manual: true }).catch((error) => log(`[reserved2] 手动唤醒异常 ${key}:`, error?.message ?? error));
           log(`控制台：手动唤醒 ${key}（${effectiveReason}${firstWake && reason !== effectiveReason ? `，首次唤醒，请求原因 ${reason} 已升级为 bootstrap` : ''}）`);
           sendJson({ ok: true, key, reason: effectiveReason, requestedReason: reason, firstWake, bypassRateLimit });
           return;
@@ -11166,7 +11168,7 @@ async function main() {
     return `${roleLine}${identityLine}${tokenLine}【提醒】你还没有完成回合收尾。请调用 qq_set_wake_config 设置下一次唤醒条件（例如继续潜水多久、@/名字/关键词/提问/概率/指定成员等），或者调用 qq_mark_read 表示你看过且决定不接。这是为了防止你忘记收尾后进入“永眠”。注意：设置潜水前先用 qq_wait_for_messages(timeoutMs=${preSleepMs}) 完成沉睡前观察；等待期间有人说话时查看 newMessages，判断不需要你参与即可收尾。`;
   }
 
-  async function sendWakePromptV2(key, reason, { bypassRateLimit = false } = {}) {
+  async function sendWakePromptV2(key, reason, { bypassRateLimit = false, manual = false } = {}) {
     if (cfg.socialV2?.enabled === false) return;
     if (modeFor(key) !== 'reserved2' || socialV2.paused) return;
     if (!isSessionAllowedInCurrentMode(key)) {
@@ -11178,6 +11180,12 @@ async function main() {
     const deadline = timerConfig?.sleepUntil;
     const ownsDeadline = () => socialV2.conversations.get(key) === st && st.wakeConfig === timerConfig;
     if (timerConfig && (timerConfig.infinite || !Number.isFinite(Date.parse(deadline)) || Date.parse(deadline) > Date.now())) return;
+    const riskDelay = manual ? 0 : contentRiskDelayV2(st, reason);
+    if (riskDelay > 0) {
+      if (timerConfig) setupSleepTimerV2(key, { retryDelayMs: riskDelay });
+      else if (reason !== 'replyCheck' && reason !== 'proactiveCheck') scheduleWakeV2(key, reason);
+      return;
+    }
     if (st.pendingWakeTimer && isPassiveObservationV2(st.pendingWakeReason) && !isPassiveObservationV2(reason)) {
       clearTimeout(st.pendingWakeTimer); st.pendingWakeTimer = null;
       st.pendingWakeReason = null; st.pendingWakeAt = null;
@@ -11420,6 +11428,7 @@ async function main() {
     cancelReplyCheckV2(key); // 真实唤醒已接管，取消普通回复检查，避免 30s 后再补一刀
     st.pendingWakeReason = reason;
     let batchMs = reason === 'observation' || reason === 'mediaReady' ? 3000 : Math.max(1000, Number(st.wakeConfig?.batchWindowMs) || 8000);
+    batchMs = Math.max(batchMs, contentRiskDelayV2(st, reason));
     const interval = cfg.socialV2?.workingMemory?.observationIntervalMs ?? 60000;
     if (key.startsWith('group:') && isPassiveObservationV2(reason) && Number.isSafeInteger(interval) && interval >= 0 && interval <= 600000) {
       batchMs = Math.max(batchMs, (Number(st.wakeConfig.lastWakeAt) || 0) + interval - Date.now());
@@ -11451,9 +11460,13 @@ async function main() {
    *     那一轮很可能已经把未读全部标读，用 unread 判断会让「到点唤醒」被静默吞掉 ——
    *     timeout 时 sleepTimer 已被清空，结果是会话停在「sleepUntil 已过期、无任何定时器」。
    */
-  function replayPendingWakeReasonsV2(key) {
+  function replayPendingWakeReasonsV2(key, { rejectedThrough } = {}) {
     const st = getSocialV2State(key);
     if (!Array.isArray(st.pendingWakeReasons) || !st.pendingWakeReasons.length) return null;
+    if (Number.isSafeInteger(rejectedThrough)) {
+      st.pendingWakeReasons = st.pendingWakeReasons.filter(item => item
+        && (isTimerWakeReason(item.reason) || Number(item.seq) > rejectedThrough));
+    }
     const messages = st.pendingWakeReasons.filter(r => r && !isTimerWakeReason(r.reason));
     if (messages.length > 1) {
       const latest = messages.reduce((a, b) => Number(a.seq) >= Number(b.seq) ? a : b);
@@ -12209,6 +12222,34 @@ async function main() {
     return { collector, ended };
   }
 
+  function contentRiskDelayV2(st, reason) {
+    return reason === 'admin' ? 0 : Math.max(0, (st.contentRisk?.until || 0) - Date.now());
+  }
+
+  function contentRiskStatusV2(st) {
+    if (!st.contentRisk) return null;
+    const { turn, count, at, until } = st.contentRisk;
+    return { turn, count, at, until };
+  }
+
+  function recordContentRisk(key, ended, sessionId) {
+    const error = ended.reason?.kind === 'error' ? ended.reason.error : null;
+    const rejected = error?.code === 'INVALID_REQUEST' && /\bcontent exists risk\b/i.test(String(error.message ?? ''));
+    const st = modeFor(key) === 'reserved2' ? getSocialV2State(key) : null;
+    if (!rejected) {
+      if (ended.reason?.kind === 'completed' && st?.contentRisk) st.contentRisk = null;
+      return false;
+    }
+    if (st?.contentRisk?.turn === ended.turn && st.contentRisk.sessionId === sessionId) return true;
+    const now = Date.now();
+    const count = st?.contentRisk && now - st.contentRisk.at < 3600000 ? Math.min(st.contentRisk.count + 1, 1000) : 1;
+    const delay = Math.min(300000, 30000 * 2 ** Math.min(count - 1, 4));
+    if (st) st.contentRisk = { turn: ended.turn, sessionId, count, at: now, until: now + delay };
+    log(`[model] Content Risk ${key} turn=${ended.turn} count=${count}${st ? ` cooldownMs=${delay}` : ''}`);
+    appendActivity(`${key} 模型拒绝处理内容（Content Risk，第 ${count} 次）`);
+    return true;
+  }
+
   async function pumpMux() {
     // 事件流重连退避：DSH 侧流被立刻关闭时（例如版本不兼容，见 issue #34），
     // 固定 3 秒重连会以每分钟 20 行的速度刷屏，真正有用的错误反而被淹没。
@@ -12271,6 +12312,10 @@ async function main() {
               sendToolSucceededSessions.delete(frame.sessionId);
               pendingSendToolCalls.delete(frame.sessionId);
               v2TurnStartAt.set(frame.sessionId, Date.now());
+              if (modeFor(key) === 'reserved2') {
+                const st = getSocialV2State(key);
+                st.turnInputSeq = st.lastUnreadSeq;
+              }
               turnLeaseNoted.delete(frame.sessionId);
             }
             if (frame.event.type === 'tool/call') {
@@ -12325,11 +12370,12 @@ async function main() {
             // collector 生命周期见 trackTurnEvent()：只为 turn/start 建、空壳 turn/end 即清。
             const { ended } = trackTurnEvent(frame.sessionId, frame.event);
             if (ended) {
+              const contentRisk = recordContentRisk(key, ended, frame.sessionId);
               // reserved2 无行动兜底：普通唤醒回合若既没发消息、也没 mark_read / set_wake_config，
               // 则累计 noActionCount；达到阈值后自动重置 WakeConfig，避免 AI 卡死。
               const silentQueueNow = social.silentTurns.get(frame.sessionId) ?? [];
               const isSilentTurn = silentQueueNow.length > 0;
-              if (key && modeFor(key) === 'reserved2' && !isSilentTurn) {
+              if (key && modeFor(key) === 'reserved2' && !isSilentTurn && !contentRisk) {
                 const st = getSocialV2State(key);
                 const turnStart = v2TurnStartAt.get(frame.sessionId) ?? 0;
                 const sendToolHit = sendToolSucceededSessions.has(frame.sessionId);
@@ -12381,7 +12427,11 @@ async function main() {
               if (pendingWakeKeys.has(key)) {
                 pendingWakeKeys.delete(key);
                 disarmPendingWakeLease(key);
-                if (wakeConfigUpdatedKeys.has(key) || markReadCalledKeys.has(key)) {
+                if (contentRisk) {
+                  wakeConfigUpdatedKeys.delete(key);
+                  markReadCalledKeys.delete(key);
+                  wakeConfigMissCount.delete(key);
+                } else if (wakeConfigUpdatedKeys.has(key) || markReadCalledKeys.has(key)) {
                   ensureWakeableV2(getSocialV2State(key), { key });
                   wakeConfigUpdatedKeys.delete(key);
                   markReadCalledKeys.delete(key);
@@ -12415,7 +12465,7 @@ async function main() {
               }
               // 繁忙期间被暂存的唤醒原因：当前 turn 结束后补一次（定时器类与消息类语义不同，
               // 详见 replayPendingWakeReasonsV2 的注释）。
-              replayPendingWakeReasonsV2(key);
+              replayPendingWakeReasonsV2(key, { rejectedThrough: contentRisk ? socialV2.conversations.get(key)?.turnInputSeq : undefined });
               if (ended.reason.kind === 'completed' && ended.text.trim()) {
                 const plain = mdToPlain(ended.text);
                 // 纯 Markdown/空白输出按“无文本”处理，避免后续 planSocialTimeline 拿空串崩溃。
@@ -12544,9 +12594,11 @@ async function main() {
                 const msg = ended.reason.error?.message ?? '未知错误';
                 const safeMsg = shouldAuditKey(key) && SENSITIVE_RE.test(msg) ? '（含敏感信息，已隐藏）' : msg.slice(0, 500);
                 // 以前这里只发 QQ、不写日志：出问题时 bridge.log 里什么都没有，排查只能靠猜（PR #24）。
-                log(`⚠️ agent 处理出错 (${key})：${safeMsg}`);
-                appendActivity(`${key} agent 处理出错：${safeMsg.slice(0, 80)}`);
-                await sendToQQ(key, `⚠️ agent 处理出错：${safeMsg}`);
+                if (!contentRisk) {
+                  log(`⚠️ agent 处理出错 (${key})：${safeMsg}`);
+                  appendActivity(`${key} agent 处理出错：${safeMsg.slice(0, 80)}`);
+                  await sendToQQ(key, `⚠️ agent 处理出错：${safeMsg}`);
+                }
                 if (isFarewell) {
                   const st = socialState(key);
                   if (st.phase === 'exiting') {
