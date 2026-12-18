@@ -4,7 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { test } from 'node:test';
+import { PNG } from 'pngjs';
 import { WorkingMemory, ObservationQueue, observationServices } from '../src/core/working-memory.mjs';
+import { cropImageTiles, imageTiles } from '../src/core/image-tiles.mjs';
 import { bridgeHarness } from './audit-bridge-harness.mjs';
 import { QQBridgeClient } from '../src/bridge-client.mjs';
 const KEY = 'group:456';
@@ -154,6 +156,62 @@ test('decisions advance a separate observation cursor and continue queued contex
   assert.equal(h.workingMemory.snapshot(KEY).messages[0].text, '聊天13');
   assert.equal(h.getSocialV2State(KEY).pendingWakeReason, 'observationContinuation');
 }));
+
+test('oversize screenshot is cropped at original coordinates and continues without losing verified summaries', async () => {
+  const dimensions = { width: 1017, height: 12800 };
+  const image = new PNG(dimensions);
+  image.data.fill(175);
+  const buffer = PNG.sync.write(image);
+  const layout = imageTiles(dimensions);
+  assert.equal(layout.length, 7);
+  assert.equal(layout[0].y + layout[0].height - layout[1].y, 160);
+  assert.equal(layout.at(-1).y + layout.at(-1).height, dimensions.height);
+  const cropCalls = [];
+  let fail = true;
+  await fixture(async ({ h, client }) => {
+    const receiveImage = (id, name) => h.handleIncoming('group', 456, {
+      self_id: 999, message_id: id, user_id: 321, group_id: 456,
+      message: [{ type: 'image', data: { url: 'https://example.com/' + name } }],
+    }, h.cfg);
+    await receiveImage(80, 'tall.png');
+    await receiveImage(81, 'normal.png');
+    await h.deliverPrompt(KEY, '', { wakeReason: 'observation' });
+    const content = h.calls.prompts.at(-1).content;
+    assert.equal(content.filter(part => part.type === 'image').length, 5);
+    assert.ok(content.some(part => part.type === 'image' && part.data === png));
+    assert.ok(content.some(part => part.type === 'text' && part.text.includes('x=0 y=1888')));
+    const record = h.workingMemory.get(KEY).media.find(item => item.tiles);
+    const sourceId = record.sourceId;
+    const save = async (indices, summary) => client.updateWorkingContext({
+      revision: (await client.workingContext()).snapshot.revision,
+      media: [{ sourceId, tiles: indices.map(index => ({ index, summary: '验证分片 ' + index })), ...(summary ? { summary } : {}) }],
+    });
+    await assert.rejects(save([7]), /实际展示|本会话已展示/);
+    await save([1, 2, 3, 4]);
+    const { mediaEvidence } = await client.workingContext({ tileSourceId: sourceId });
+    assert.equal(mediaEvidence.filter(part => part.type === 'image').length, 2);
+    assert.ok(mediaEvidence.some(part => part.type === 'text' && part.text.includes('裁切失败分片：6')));
+    await save([5, 7], '仅合并实际取得的分片');
+    assert.equal(h.workingMemory.get(KEY).media.find(item => item.sourceId === sourceId).status, 'partial');
+    fail = false;
+    const retry = await client.workingContext({ tileSourceId: sourceId, retryTiles: true });
+    const [tile] = retry.mediaEvidence.filter(part => part.type === 'image');
+    assert.deepEqual({ ...h.getImageDimensions(Buffer.from(tile.data, 'base64')) }, { width: 1017, height: 2048 });
+    assert.deepEqual(cropCalls.at(-1), [6]);
+    await save([6], '完整合并七个分片');
+    const complete = h.workingMemory.get(KEY).media.find(item => item.sourceId === sourceId);
+    assert.equal(complete.status, 'understood');
+    assert.equal(complete.tiles[0].summary, '验证分片 1');
+    assert.equal(complete.summary, '完整合并七个分片');
+  }, {}, {
+    safeFetchBuffer: async url => ({ buffer: String(url).includes('tall.png') ? buffer : Buffer.from(png, 'base64') }),
+    cropImageTiles: async (bytes, tiles, options) => {
+      cropCalls.push(tiles.map(tile => tile.index));
+      const results = await cropImageTiles(bytes, tiles.filter(tile => !fail || tile.index !== 6), options);
+      return fail ? [...results, { ...tiles.find(tile => tile.index === 6), failed: true }] : results;
+    },
+  });
+});
 
 test('manual image recovery can replace a failed automatic read and save a verified summary', async () => {
   let available = false;

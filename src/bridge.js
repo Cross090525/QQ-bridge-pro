@@ -17,6 +17,7 @@ import { ContentSourceStore, normalizeIncomingContent, normalizeOutgoingContent,
 import { FrameworkMediaStore } from './framework/media-store.mjs';
 import { ContentServiceRuntime } from './framework/services.mjs';
 import { WorkingMemory, ObservationQueue, observationServices } from './core/working-memory.mjs';
+import { IMAGE_SIDE_LIMIT, imageTiles, cropImageTiles } from './core/image-tiles.mjs';
 import { TaskMemory } from './core/task-memory.mjs';
 import { MemoryConsolidation } from './core/memory-consolidation.mjs';
 import { TemporalRecall } from './core/temporal-recall.mjs';
@@ -1579,7 +1580,36 @@ async function main() {
     const media = workingMemory.get(key).media.filter(m => m.sourceId === sourceId);
     workingMemory.offered(key, { messages: [], media, topics: [], facts: [], questions: [], uncertainties: [] }, [sourceId]);
   }
-  async function prepareObservationV2(key) {
+  async function prepareObservationImages(key, job, signal) {
+    const original = job.parts.find(part => part.type === 'image');
+    if (!original) return;
+    const buffer = Buffer.from(original.data, 'base64'), size = getImageDimensions(buffer);
+    if (!size || Math.max(size.width, size.height) <= IMAGE_SIDE_LIMIT) return;
+    if (size.width * size.height > MAX_MEDIA_PIXELS) throw Error('图片像素超限');
+    const tiles = imageTiles(size);
+    const saved = workingMemory.get(key).media.find(item => item.sourceId === job.sourceId)?.tiles || [];
+    const deferred = tiles.filter(tile => !saved.some(item => item.index === tile.index && item.summary));
+    job.tileLayout = tiles;
+    job.parts = job.parts.filter(part => part !== original);
+    job.tiles = await cropImageTiles(buffer, deferred, { signal });
+    job.parts.unshift(...job.tiles.filter(tile => tile.data).map(tile => ({
+      type: 'image', mediaType: 'image/jpeg', data: tile.data.toString('base64'),
+      tile: { index: tile.index, x: tile.x, y: tile.y, width: tile.width, height: tile.height },
+    })));
+    for (const tile of job.tiles) delete tile.data;
+  }
+  function acceptObservationDelivery(key, observation) {
+    for (const { job, tiles, extras } of observation.tileBatches || []) {
+      workingMemory.offerTiles(key, job.sourceId, tiles);
+      job.reportedMissing = true;
+      job.parts = job.parts.filter(part => !tiles.includes(part.tile?.index) && !extras.includes(part));
+    }
+    for (const job of observation.jobs || []) {
+      job.delivered = true; job.parts = [];
+      if (!job.quotaBlocked) workingMemory.media(key, job.sourceId, { offeredAt: Date.now() });
+    }
+  }
+  async function prepareObservationV2(key, { tileSourceId, retryTiles = false } = {}) {
     if (!workingEnabled()) return { parts: [], sources: [] };
     const st = getSocialV2State(key), token = st.agentToken, policy = sessionPolicy(key);
     const mediaPolicy = () => permissionDigest([extensionPermissions.revision, contentServices.services, v2ToolEnabled('getImages'), v2ToolEnabled('contentServices')]);
@@ -1592,26 +1622,32 @@ async function main() {
     assertLive();
     const state = workingMemory.get(key);
     const currentMessages = workingMemory.annotate(key, state.messages).filter(message => message.replyEligible);
-    const sources = [...new Set(currentMessages.slice().reverse().flatMap(m => m.media.map(x => x.sourceId)))];
+    const sources = tileSourceId ? [tileSourceId] : [...new Set(currentMessages.slice().reverse().flatMap(m => m.media.map(x => x.sourceId)))];
     const jobs = [];
     for (const sourceId of sources) {
       const old = workingMemory.get(key).media.find(m => m.sourceId === sourceId);
       if (old?.status === 'understood' || old?.offeredAt || ['failed', 'unavailable', 'quota_timeout'].includes(old?.status)) continue;
       const message = state.messages.find(m => m.media.some(ref => ref.sourceId === sourceId));
-      if ((old?.quotaDeadline && Date.now() >= old.quotaDeadline) || (!old?.quotaDeadline && message?.time < observationStartedAt && Date.now() - message.time >= 300000)) {
+      if (!tileSourceId && !old?.tiles && ((old?.quotaDeadline && Date.now() >= old.quotaDeadline) || (!old?.quotaDeadline && message?.time < observationStartedAt && Date.now() - message.time >= 300000))) {
         workingMemory.media(key, sourceId, { status: 'quota_timeout', evidence: '历史待处理媒体已超时，停止自动补读；需要时由当前任务明确补查。', offeredAt: Date.now() });
         continue;
       }
       const signature = permissionDigest([key, sourceId, token, policy, extensionPermissions.revision,
         contentServices.services, v2ToolEnabled('getImages'), v2ToolEnabled('contentServices')]);
       let job = observationJobs.get(signature);
+      if (retryTiles && job?.done) {
+        observationJobs.delete(signature);
+        job = null;
+      }
       if (job?.delivered) continue;
+      if (!tileSourceId && !job && old?.tiles && old.tiles.every(tile => tile.summary || tile.status === 'failed' || tile.offeredAt)) continue;
       if (!job) {
         if ([...observationJobs.values()].filter(j => !j.done).length >= 24) break;
         if (jobs.length >= 5) break;
         job = { parts: [], sourceId, key, done: false, delivered: false };
-        workingMemory.media(key, sourceId, { status: 'pending', evidence: '', summary: '' });
+        if (!old?.tiles) workingMemory.media(key, sourceId, { status: 'pending', evidence: '' });
         const source = contentSources.get(key, sourceId);
+        if (!source) continue;
         const budget = quotaBudget(key, 'media:' + source.messageId);
         if (old?.quotaDeadline) budget.deadline = Math.min(budget.deadline || Infinity, old.quotaDeadline);
         const observationContext = { ...requestContext.getStore(), quotaBudget: budget, mediaQuota: { key, sourceId, permit: null } };
@@ -1646,22 +1682,25 @@ async function main() {
                 }
               }
             }
+            await prepareObservationImages(key, job, observationContext.signal);
             assertLive();
             if (!successful) {
               job.parts = [];
               workingMemory.media(key, sourceId, { status: 'unavailable', evidence: '未取得获准的识别结果；可能未配置服务或识别失败，内容未知，不代表无关。' });
             }
+            else if (job.tiles) workingMemory.prepareTiles(key, sourceId, job.tileLayout, job.tiles);
             else workingMemory.media(key, sourceId, { status: 'prepared', evidence: job.parts.filter(c => c.type === 'text').map(c => c.text).join('\n').slice(0, 2500) || '图片证据已准备，需视觉理解。' });
           } catch (error) {
             job.parts = [];
             job.quotaBlocked = error?.code === 'QUOTA_EXHAUSTED';
             job.quotaTimedOut = error?.code === 'QUOTA_TIMEOUT';
             job.retryQuota = error?.statusCode === 409 && /^用量/.test(error.message);
-            try { assertLive(); workingMemory.media(key, sourceId, { status: job.quotaTimedOut ? 'quota_timeout' : job.quotaBlocked ? 'quota_blocked' : 'failed', evidence: job.quotaTimedOut ? '额度等待已达5分钟，停止补读；必须按已取得信息回应并说明此部分未知。' : job.quotaBlocked ? '阅读额度暂满，到期自动恢复，也可请管理员提前重置；内容尚未知。' : '识别失败或来源已过期，内容未知；可使用获准工具补充，不得假装已理解。' }); } catch {}
+            const status = old?.tiles ? 'partial' : job.quotaTimedOut ? 'quota_timeout' : job.quotaBlocked ? 'quota_blocked' : 'failed';
+            try { assertLive(); workingMemory.media(key, sourceId, { status, evidence: job.quotaTimedOut ? '额度等待已达5分钟，停止补读；必须按已取得信息回应并说明此部分未知。' : job.quotaBlocked ? '阅读额度暂满，到期自动恢复，也可请管理员提前重置；内容尚未知。' : '识别失败或来源已过期，内容未知；可使用获准工具补充，不得假装已理解。' }); } catch {}
           } finally {
             job.done = true;
             if (job.retryQuota) observationJobs.delete(signature);
-            try { assertLive(); if (!job.quotaBlocked) scheduleWakeV2(key, 'mediaReady'); } catch {}
+            try { assertLive(); if (!tileSourceId && !job.quotaBlocked) scheduleWakeV2(key, 'mediaReady'); } catch {}
           }
         })).catch(() => { job.done = true; });
         observationJobs.set(signature, job);
@@ -1679,10 +1718,39 @@ async function main() {
     try { await Promise.race([Promise.all(jobs.map(j => j.promise)), new Promise(resolve => { timer = setTimeout(resolve, 2500); })]); }
     finally { clearTimeout(timer); }
     assertLive();
-    const parts = [], offered = [], deliveredJobs = jobs.filter(j => j.done && !j.parts.length);
+    const parts = [], offered = [], tileBatches = [], deliveredJobs = jobs.filter(j => j.done && !j.parts.length && !j.tiles);
     const timedOut = jobs.some(j => j.quotaTimedOut);
     if (timedOut) parts.push({ type: 'text', text: '【额度等待已满5分钟】剩余媒体未读取。现在必须按已取得的聊天与图片证据发言，明确未读范围，不再等待或补读。' }); let bytes = 0, images = 0;
-    for (const job of jobs.filter(j => j.done && j.parts.length)) {
+    for (const job of jobs.filter(j => j.done && (j.parts.length || j.tiles?.some(tile => tile.failed) && !j.reportedMissing))) {
+      if (!contentSources.get(key, job.sourceId) || !workingMemory.get(key).media.some(item => item.sourceId === job.sourceId)) continue;
+      if (job.tiles) {
+        const accepted = [], selected = [];
+        for (const part of job.parts) {
+          if (!part.tile) continue;
+          if (images >= 5 || bytes + part.data.length > 12000000) break;
+          const { tile, ...image } = part;
+          selected.push(tile.index);
+          accepted.push({ type: 'text', text: `分片 ${tile.index}/${job.tileLayout.length}，原图坐标 x=${tile.x} y=${tile.y}，大小 ${tile.width}×${tile.height}` }, image);
+          images++; bytes += part.data.length;
+        }
+        const extras = [];
+        for (const part of job.parts.filter(item => !item.tile)) {
+          if (part.type === 'image') {
+            const size = getImageDimensions(Buffer.from(part.data, 'base64'));
+            if (size && Math.max(size.width, size.height) > IMAGE_SIDE_LIMIT) continue;
+            if (images >= 5 || bytes + part.data.length > 12000000) continue;
+            images++; bytes += part.data.length;
+            accepted.push(part);
+          } else accepted.push({ type: 'text', text: String(part.text).slice(0, 3000) });
+          extras.push(part);
+        }
+        const missing = job.tiles.filter(tile => tile.failed).map(tile => tile.index);
+        if (accepted.length || missing.length && !job.reportedMissing) {
+          parts.push({ type: 'text', text: `【图片分片 sourceId=${job.sourceId}】按序逐片读取，用 qq_working_memory update 的 media:[{sourceId,tiles:[{index,summary}]}] 保存各片简要理解。用 read 的 input:{tileSourceId:sourceId} 取得下一批，失败的分片可加 retryTiles:true 重试。读完可用分片后，按原图位置合并段落和表格，去除重叠内容，以 media[].summary 保存总览。当前批次 ${selected.join('、') || '无'}。${missing.length ? '裁切失败分片：' + missing.join('、') + '，这部分内容未知。' : ''}` }, ...accepted);
+          tileBatches.push({ job, tiles: selected, extras });
+        }
+        continue;
+      }
       const accepted = [];
       for (const part of job.parts) {
         if (part.type === 'image') {
@@ -1697,7 +1765,7 @@ async function main() {
         if (allImages === shownImages) deliveredJobs.push(job);
       }
     }
-    return { parts, sources: offered, jobs: deliveredJobs, timedOut };
+    return { parts, sources: offered, jobs: deliveredJobs, tileBatches, timedOut };
   }
   let debateBaseUrl = '';
   const debateWorkers = new ManagedDebateWorkers({ directory: path.join(STATE_DIR, 'debate-workers'),
@@ -5598,6 +5666,25 @@ async function main() {
             || (req.headers['x-agent-token'] && (socialV2.paused || cfg.socialV2?.enabled === false || !workingEnabled()))) throw frameworkError('实时工作记忆不可用', 403);
           if (req.headers['x-agent-token'] && !agentTokenOk(key, req.headers['x-agent-token'])) throw frameworkError('会话令牌无效', 403);
           if (req.method === 'GET') {
+            const tileSourceId = url.searchParams.get('tileSourceId');
+            if (tileSourceId) {
+              if (!req.headers['x-agent-token'] || !v2ToolEnabled('getImages')) throw frameworkError('读取图片分片需要当前会话的看图权限', 403);
+              const media = workingMemory.get(key).media.find(item => item.sourceId === tileSourceId);
+              if (!media?.tiles || !contentSources.get(key, tileSourceId)) throw frameworkError('未找到当前会话的图片分片', 404);
+              const settings = { tileSourceId };
+              let evidence = await prepareObservationV2(key, { ...settings, retryTiles: url.searchParams.get('retryTiles') === 'true' });
+              if (!evidence.parts.length) {
+                const running = [...observationJobs.values()].find(job => job.key === key && job.sourceId === tileSourceId && !job.done);
+                if (running) {
+                  await running.promise;
+                  evidence = await prepareObservationV2(key, settings);
+                }
+              }
+              requestContext.getStore()?.assertLive?.();
+              acceptObservationDelivery(key, evidence);
+              const record = workingMemory.get(key).media.find(item => item.sourceId === tileSourceId);
+              sendJson({ ok: true, key, media: record, mediaEvidence: evidence.parts }); return;
+            }
             const snapshot = workingMemory.snapshot(key, { query: url.searchParams.get('query') || '', messageId: url.searchParams.get('messageId') || '' });
             if (req.headers['x-agent-token']) {
               workingMemory.offered(key, snapshot);
@@ -7099,7 +7186,8 @@ async function main() {
             const memory = workingMemory.get(key);
             const pendingMedia = workingMemory.annotate(key, memory.messages).filter(message => message.replyEligible).some(m => m.media.some(ref => {
               const item = memory.media.find(v => v.sourceId === ref.sourceId);
-              return !item || (!item.offeredAt && !['understood', 'failed', 'unavailable', 'quota_timeout'].includes(item.status));
+              return !item || (!item.offeredAt && !['understood', 'failed', 'unavailable', 'quota_timeout'].includes(item.status)
+                && (!item.tiles || item.tiles.some(tile => tile.status === 'ready' && !tile.offeredAt)));
             }));
             if (pendingMedia) {
               let evidence = await prepareObservationV2(key);
@@ -7110,7 +7198,7 @@ async function main() {
               }
               requestContext.getStore()?.assertLive?.();
               const snapshot = workingMemory.snapshot(key); workingMemory.offered(key, snapshot, evidence.sources);
-              for (const job of evidence.jobs || []) { job.delivered = true; job.parts = []; if (!job.quotaBlocked) workingMemory.media(key, job.sourceId, { offeredAt: Date.now() }); }
+              acceptObservationDelivery(key, evidence);
               sendJson({ ok: true, key, arrived: false, timeout: !!evidence.timedOut, quotaTimeout: !!evidence.timedOut,
                 mediaPending: true, mediaEvidence: evidence.parts, newMessages: [], readThroughSeq: readThroughSeqV2(getSocialV2State(key)),
                 note: evidence.timedOut ? '已等待额度5分钟，立即按已取得证据回应，说明未读部分。' : '先理解这些媒体证据；继续读取剩余媒体后再决定发言，不要把未读内容当作无关。' }); return;
@@ -9923,6 +10011,12 @@ async function main() {
       catch (error) { if (error.code !== 'QUOTA_EXHAUSTED') throw error; imageParts = [{ type: 'text', text: '图片读取额度暂满，到期自动恢复，也可请管理员提前重置；这些图片内容未知。' }]; }
       content = [{ type: 'text', text: contextualPrompt() }, ...observation.parts, ...imageParts];
     }
+    content = content.map(part => {
+      if (part.type !== 'image') return part;
+      const size = getImageDimensions(Buffer.from(part.data, 'base64'));
+      return size && Math.max(size.width, size.height) > IMAGE_SIDE_LIMIT
+        ? { type: 'text', text: '一张图片超过 DSH 附件尺寸限制，本轮跳过该附件。' } : part;
+    });
     // 媒体解析成功后再标记退场，避免解析异常时残留退场标记。
     if (!isCurrentSession(key, sessionId)) throw new Error('投递前会话已重置或权限已变化');
     if (opts.farewell) social.exitingSessions.add(sessionId);
@@ -9946,7 +10040,7 @@ async function main() {
       if (candidateContext?.items?.length) memoryConsolidation.offered(key, candidateContext.items.map(item => item.id));
       participation.presented(key, workingPacket.messages);
       noteModelMessagesV2(wakeState, workingPacket.messages.filter(m => wakeState.unread.some(n => n.seq === m.seq && n.time === m.time)));
-      for (const job of observation.jobs || []) { job.delivered = true; job.parts = []; if (!job.quotaBlocked) workingMemory.media(key, job.sourceId, { offeredAt: Date.now() }); }
+      acceptObservationDelivery(key, observation);
     }
     if (wakeState && isCurrentSession(key, sessionId) && wakeState.agentToken === wakeToken) noteModelMessagesV2(wakeState, latestOfferedMessages);
     if (wakeSnapshot && isCurrentSession(key, sessionId)

@@ -28,6 +28,7 @@ import { selectRelevantSlang } from '../src/slang-reference.mjs';
 import { SlangReferenceStore } from '../src/core/slang-reference-store.mjs';
 import * as participation from '../src/core/participation.mjs';
 import { WorkingMemory, ObservationQueue, observationServices } from '../src/core/working-memory.mjs';
+import { IMAGE_SIDE_LIMIT, imageTiles, cropImageTiles } from '../src/core/image-tiles.mjs';
 import { TaskMemory } from '../src/core/task-memory.mjs';
 import { MemoryConsolidation } from '../src/core/memory-consolidation.mjs';
 import { TemporalRecall } from '../src/core/temporal-recall.mjs';
@@ -194,7 +195,7 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     SnowLumaWebSocketClient: FakeBot, text: (s) => s,
     discoverDshLaunchToken: () => '', unwrap, createTurnCollector,
     ...markdown, ...sensitive, ...wait, ...safeFetch, ...forward, ...slang, ...sticker,
-    ...modelPrices, ...tokenLedger, ...voiceLib, ...stateAcl, ...presetPrompt, ...roleCard, ...dualMode, ...contextQuery, selectRelevantSlang, SlangReferenceStore, ...participation, ...publicApi, WorkingMemory, ObservationQueue, observationServices,
+    ...modelPrices, ...tokenLedger, ...voiceLib, ...stateAcl, ...presetPrompt, ...roleCard, ...dualMode, ...contextQuery, selectRelevantSlang, SlangReferenceStore, ...participation, ...publicApi, WorkingMemory, ObservationQueue, observationServices, IMAGE_SIDE_LIMIT, imageTiles, cropImageTiles,
     ...frameworkContent, FrameworkMediaStore, ContentServiceRuntime, ...extensionPermissionsModule, MemoryProviderRuntime, TaskMemory, MemoryConsolidation, TemporalRecall, normalizeMessageFreshness, MESSAGE_FRESHNESS_GUIDANCE, ...memoryCompat, DebateTasks, handleDebateApi, projectDebateContext,
     DebateRequests, normalizeDebateWake, ManagedDebateWorkers, spawn: () => { throw Error('fixture forbids real worker spawning'); },
     DshDebateAnalyzer, UsageQuotas: class extends UsageQuotas { constructor(options) { super({ ...options, waitMs: 0 }); } }, normalizeQuotaConfig, QUOTA_RESOURCES,

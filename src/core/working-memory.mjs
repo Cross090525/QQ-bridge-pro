@@ -76,6 +76,8 @@ export class WorkingMemory {
     state.memoryReviews = state.memoryReviews.filter(item => retained.has(item.id));
     const sources = new Set(state.messages.flatMap(m => m.media.map(x => x.sourceId)));
     state.media = state.media.filter(m => sources.has(m.sourceId));
+    const receipt = this.receipts.get(key);
+    for (const sourceId of receipt?.tiles?.keys() || []) if (!sources.has(sourceId)) receipt.tiles.delete(sourceId);
     state.updatedAt = this.now(); this.save(key, state);
   }
   media(key, sourceId, patch) {
@@ -86,6 +88,27 @@ export class WorkingMemory {
     // markers independently: doing so would repeatedly re-run old media jobs.
     state.media = [...state.media.filter(m => m.sourceId !== sourceId), { ...old, ...patch, sourceId, updatedAt: this.now() }];
     this.save(key, state);
+  }
+  prepareTiles(key, sourceId, layout, results) {
+    const previous = this.get(key).media.find(item => item.sourceId === sourceId)?.tiles || [];
+    const tiles = layout.map(tile => {
+      const prior = previous.find(item => item.index === tile.index && item.x === tile.x && item.y === tile.y && item.width === tile.width && item.height === tile.height);
+      const result = results.find(item => item.index === tile.index);
+      if (prior?.summary || !result && prior) return prior;
+      return { ...tile, status: result?.failed ? 'failed' : 'ready' };
+    });
+    this.media(key, sourceId, { status: 'partial', tiles, evidence: `原图共 ${tiles.length} 片，分片进度见 tiles。` });
+  }
+  offerTiles(key, sourceId, indices) {
+    const record = this.get(key).media.find(item => item.sourceId === sourceId);
+    if (!record?.tiles || !indices.length) return;
+    if (indices.some(index => !record.tiles.some(tile => tile.index === index && tile.status !== 'failed'))) fail('分片证据已失效');
+    this.media(key, sourceId, { tiles: record.tiles.map(tile => indices.includes(tile.index) ? { ...tile, offeredAt: this.now() } : tile) });
+    const receipt = this.receipts.get(key) || { ids: new Set(), media: new Set() };
+    receipt.media.add(sourceId);
+    receipt.tiles ??= new Map();
+    receipt.tiles.set(sourceId, new Set([...(receipt.tiles.get(sourceId) || []), ...indices]));
+    this.receipts.set(key, receipt);
   }
   annotate(key, messages) {
     const options = { now: this.now(), policy: normalizeMessageFreshness(this.getFreshness()), readThroughSeq: this.getReadThroughSeq(key) };
@@ -251,8 +274,27 @@ export class WorkingMemory {
     if (input.media !== undefined) {
       if (!Array.isArray(input.media) || input.media.length > 10) fail('媒体摘要过多');
       for (const item of input.media) {
-        if (!item || !receipt?.media.has(item.sourceId) || typeof item.summary !== 'string' || !item.summary.trim() || item.summary.length > 600) fail('只能总结已提供证据的媒体');
+        if (!item || !receipt?.media.has(item.sourceId)) fail('只能总结已提供证据的媒体');
         const target = state.media.find(m => m.sourceId === item.sourceId);
+        if (target?.tiles) {
+          if (item.tiles === undefined && item.summary === undefined || item.tiles !== undefined && (!Array.isArray(item.tiles) || !item.tiles.length || item.tiles.length > 5)) fail('分片摘要每批需要 1 至 5 片');
+          for (const result of item.tiles || []) {
+            const tile = target.tiles.find(part => part.index === result?.index);
+            if (!tile || !receipt.tiles?.get(item.sourceId)?.has(tile.index) || typeof result.summary !== 'string' || !result.summary.trim() || result.summary.length > 400) fail('只能总结本会话已展示的分片');
+            tile.summary = result.summary.trim();
+            tile.status = 'understood';
+          }
+          if (item.summary !== undefined) {
+            const complete = target.tiles.every(tile => tile.summary);
+            const partial = target.tiles.some(tile => tile.summary) && target.tiles.every(tile => tile.summary || tile.status === 'failed');
+            if ((!complete && !partial) || typeof item.summary !== 'string' || !item.summary.trim() || item.summary.length > 600) fail('合并摘要需要先整理全部已取得的分片');
+            target.summary = item.summary.trim();
+            target.status = complete ? 'understood' : 'partial';
+          }
+          target.updatedAt = this.now();
+          continue;
+        }
+        if (typeof item.summary !== 'string' || !item.summary.trim() || item.summary.length > 600) fail('只能总结已提供证据的媒体');
         if (!target || !['prepared', 'understood'].includes(target.status)) fail('媒体证据已失效');
         target.summary = item.summary; target.status = 'understood'; target.updatedAt = this.now();
       }
@@ -284,6 +326,7 @@ export class WorkingMemory {
       for (const id of input.discardMessageIds) receipt.ids.delete(id);
       receipt.batch = (receipt.batch || []).filter(id => !state.deletedIds.includes(id));
       receipt.media = new Set([...receipt.media].filter(id => state.media.some(m => m.sourceId === id)));
+      for (const sourceId of receipt.tiles?.keys() || []) if (!receipt.media.has(sourceId)) receipt.tiles.delete(sourceId);
     }
     return { revision: state.revision, decision: state.decision };
   }

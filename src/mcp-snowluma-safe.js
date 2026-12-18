@@ -996,10 +996,15 @@ server.tool('qq_working_memory', '读取或更新当前群的实时工作记忆�
 }, async ({ key, token, operation, input }) => {
   try {
     const search = new URLSearchParams({ key, ...(input?.query ? { query: input.query } : {}), ...(input?.messageId ? { messageId: input.messageId } : {}) });
+    if (typeof input?.tileSourceId === 'string') search.set('tileSourceId', input.tileSourceId);
+    if (input?.retryTiles === true) search.set('retryTiles', 'true');
     const result = await agentApi('/api/v1/working/context' + (operation === 'read' ? '?' + search : ''), {
       ...(operation === 'update' ? { method: 'POST', body: JSON.stringify({ ...input, key }) } : {}), headers: { 'x-agent-token': token },
     });
-    return { content: [{ type: 'text', text: serializeModelData(result) }] };
+    const { mediaEvidence = [], ...metadata } = result;
+    return { content: [{ type: 'text', text: serializeModelData(metadata) }, ...mediaEvidence.map(part => part.type === 'image'
+      ? { type: 'image', mimeType: part.mediaType, data: part.data }
+      : { type: 'text', text: part.text })] };
   } catch (error) { return { isError: true, content: [{ type: 'text', text: `实时记忆操作失败：${error.message}` }] }; }
 });
 

@@ -45,7 +45,9 @@ export class QQBridgeClient {
     if (!['query', 'write', 'update', 'delete', 'clear', 'ingest'].includes(operation)) throw new TypeError('未知记忆操作');
     return this.request(`/api/v1/memory/${operation}`, { method: 'POST', body: { providerId, approvalId, input } });
   }
-  workingContext({ query, messageId } = {}) { return this.request('/api/v1/working/context', { params: { query, messageId } }); }
+  workingContext({ query, messageId, tileSourceId, retryTiles } = {}) {
+    return this.request('/api/v1/working/context', { params: { query, messageId, tileSourceId, retryTiles: retryTiles === true ? 'true' : undefined } });
+  }
   updateWorkingContext(input) { return this.request('/api/v1/working/context', { method: 'POST', body: input }); }
   tasks(params = {}) { return this.request('/api/v1/tasks', { params }); }
   memoryCandidates(params = {}) { return this.request('/api/v1/memory/consolidation', { params }); }
