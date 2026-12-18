@@ -85,6 +85,8 @@
 离线安全回归：`node scripts/test-audit-setup.mjs` 与 `node scripts/test-audit-setup-guards.mjs`。后者直接执行两套 preset 的限制插件，验证本地工具、未声明工具与裸 `web_fetch` / `web_search` 被拒绝，而带 SSRF 防护的 `mcp__web-search-safe__*` 仍然可用。更新 preset 后需重新运行安装脚本并重启 DSH，现有 DSH 安装中的旧副本才会更新。
 
 1. **一键自检**：`npm run verify:adaptation` —— 检查 preset persona schema、bundle patch 与工具守卫、版本身份和 fail-closed 护栏，并对**运行中的 DSH 0.2.0-rc.2**实测契约（`qq-mode` 命名空间、`session/projections`、`session/control`、`stopSessionWork`、`$events` ready 帧、`session/modelCatalog` 与点号 endpoint）。断言数量会随适配器更新；此命令需要可访问的 DSH 环境。
+
+   DeepSeek 返回 `MALFORMED_RESPONSE` 或 `STREAM_CLOSED` 时，可在 DSH 0.2.0-rc.2 上执行 `node scripts/setup-dsh.mjs web --model-retry`，随后重启 DSH。该选项为 DeepSeek API Key 与账号两条原生路由加入有界重试策略，保留已有自定义策略。DSH 会记录 `llm/retry` 与 `llm/retry-started` 事件，重试发生在失败的模型步骤执行工具前，每步最多五次。该策略也适用于同一 DSH profile 内使用这两条路由的其他会话。
    > 若你的环境禁止起子进程（例如在 DSH 的沙箱会话里跑），脚本内那批 `node --check` 语法检查会被**显式记为跳过**（`⏭`）而不是报假失败 —— 请在普通终端重跑以覆盖它们。
 2. **切换桥接模式**：打开桥接控制台（默认 `http://127.0.0.1:3100`），顶部的「聊天模式 / 封闭 Agent / 一代仿真模式 / 二代仿真模式」按钮即为当前生效的切换入口。控制台会同时写入 DSH 设置与本地 `state/mode.json`。
    > ℹ️ DSH 设置页 `Plugins → Plugin configuration` 里**不会**出现 `qq-mode` 卡片：该槽位要求插件自带浏览器半（`package.json` 的 `dsh.client` + `lib/client.js`），而 `plugins/qq-mode-console` 只实现了 host 半。`qq-mode` 命名空间本身**可用**（`settings/describe` 能列出、`settings/update` 能写成功），缺的只是那张 GUI 表单 —— 所以模式改走控制台。参见下方「常见问题」。

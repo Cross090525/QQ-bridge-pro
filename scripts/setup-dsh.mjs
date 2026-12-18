@@ -10,7 +10,7 @@
 //   3. 在 profile package.json 中注册两个 bundle：qq-mode-console、qq-agent-presets
 //
 // 用法：
-//   node scripts/setup-dsh.mjs [profile]
+//   node scripts/setup-dsh.mjs [profile] [--model-retry]
 //
 // 默认 profile 为 web；可用环境变量 DSH_HOME 指定 DSH 根目录。
 import fs from 'node:fs';
@@ -24,7 +24,13 @@ import { BUNDLE_DIR, PRESETS, buildPatches, patchFileFor } from './build-agent-p
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
 const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
-const PROFILE = process.argv[2] || 'web';
+const args = process.argv.slice(2);
+const modelRetry = args.includes('--model-retry');
+const profileArgs = args.filter(arg => arg !== '--model-retry');
+if (profileArgs.length > 1 || profileArgs[0]?.startsWith('--')) fatal('usage: setup-dsh.mjs [profile] [--model-retry]');
+const PROFILE = profileArgs[0] || 'web';
+
+const DEEPSEEK_RETRY_CODES = ['EMPTY_RESPONSE', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT', 'MALFORMED_RESPONSE', 'STREAM_CLOSED'];
 
 // A profile is a directory name, never a path (same boundary as DSH itself).
 if (PROFILE === '.' || PROFILE === '..' || PROFILE === 'node_modules'
@@ -182,6 +188,18 @@ function prepareCordisPatch() {
     });
     // Retain shared insert parents and their selectors/other operation fields.
     if (entries.length || Object.keys(operation).length > 1) kept.push({ ...operation, insert: entries });
+  }
+  if (modelRetry) {
+    for (const id of ['llm-deepseek', 'llm-deepseek-account']) {
+      const rows = kept.flatMap(operation => operation.insert ?? [operation]).filter(entry => entry?.id === id);
+      if (rows.some(row => Object.hasOwn(row.config ?? {}, 'retryPolicy'))) {
+        log(`${id}: 保留已有 retryPolicy`);
+        continue;
+      }
+      const row = rows.at(-1) ?? { id };
+      row.config = { ...row.config, retryPolicy: { mode: 'normal', maxRetries: 5, retryableCodes: DEEPSEEK_RETRY_CODES } };
+      if (!rows.length) kept.push(row);
+    }
   }
   const text = (kept.length ? `${yaml.dump(kept, { lineWidth: -1, noRefs: true })}\n` : '') + mcpEntries();
   return { patchFile, original, text, removed };

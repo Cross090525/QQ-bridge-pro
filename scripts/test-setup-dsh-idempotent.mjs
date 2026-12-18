@@ -19,6 +19,12 @@ fs.mkdirSync(path.join(tmpHome, 'plugins'), { recursive: true });
 // 预置一个「历史版本」patch：无 BEGIN/END 标记、含空的 [] 根节点、只挂了 2 个 MCP
 const legacyPatch = `# legacy profile patch
 []
+- id: llm-deepseek-account
+  config:
+    retryPolicy:
+      mode: normal
+      maxRetries: 1
+
 - insert:
     - id: mcp-snowluma
       name: '@deepseek-ai/dsh-mcp-client'
@@ -51,7 +57,7 @@ fs.writeFileSync(path.join(tmpHome, 'profiles', 'web', 'package.json'), JSON.str
 fs.symlinkSync(path.join(ROOT, 'plugins', 'qq-mode-console'), path.join(tmpHome, 'plugins', 'qq-mode-console'), 'junction');
 
 function runSetup(label) {
-  const r = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'setup-dsh.mjs'), 'web'], {
+  const r = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'setup-dsh.mjs'), 'web', '--model-retry'], {
     // 保留最小 PATH（进程启动需要），但把 dsh CLI 排除在外 → 跳过自动 pnpm 安装那一步
     env: { ...process.env, DSH_HOME: tmpHome, PATH: path.dirname(process.execPath) },
     encoding: 'utf8',
@@ -100,6 +106,14 @@ if (doc) {
   if (!ok) failed += 1;
   const ids = doc.filter((e) => e?.insert).flatMap((e) => e.insert.map((x) => x.id));
   console.log(`   解析出的 MCP id: ${ids.join(', ')}`);
+  const provider = doc.filter(entry => entry.id === 'llm-deepseek');
+  const policy = provider[0]?.config.retryPolicy;
+  const retryOk = provider.length === 1 && policy?.mode === 'normal' && policy.maxRetries === 5
+    && ['SERVER', 'MALFORMED_RESPONSE', 'STREAM_CLOSED'].every(code => policy.retryableCodes.includes(code))
+    && !policy.retryableCodes.includes('INVALID_REQUEST')
+    && doc.find(entry => entry.id === 'llm-deepseek-account')?.config.retryPolicy.maxRetries === 1;
+  console.log(`${retryOk ? '✅' : '❌'} 有界步骤重试幂等，保留用户自定义策略`);
+  if (!retryOk) failed += 1;
 }
 
 // 断言 5：profile package.json 含两个 bundle（qq-mode-console + qq-agent-presets），且未破坏其他 bundle
