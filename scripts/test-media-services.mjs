@@ -161,6 +161,64 @@ test('standalone QQ voice keeps real local SenseVoice; storyboard marks failed A
 }));
 
 test('native subprocesses stop on timeout and oversized output', async () => {
-  await assert.rejects(runMedia(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { timeoutMs: 80 }), /超时|取消/);
-  await assert.rejects(runMedia(process.execPath, ['-e', "process.stdout.write('x'.repeat(10000))"], { maxOutput: 100 }), /超时|取消/);
+  await assert.rejects(runMedia(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { timeoutMs: 80, phase: 'probe' }), error => {
+    assert.equal(error.code, 'MEDIA_TIMEOUT');
+    assert.equal(error.phase, 'probe');
+    assert.equal(error.budgetMs, 80);
+    return true;
+  });
+  await assert.rejects(runMedia(process.execPath, ['-e', "process.stdout.write('x'.repeat(10000))"], { maxOutput: 100 }), { code: 'MEDIA_OUTPUT_LIMIT' });
+});
+
+test('QQ sticker failure logs its HTTP status without a signed URL or response text', async () => {
+  const h = await bridgeHarness({ globals: { safeFetchBuffer: async () => {
+    throw Object.assign(Error('synthetic-private-body'), { imageStage: 'http', statusCode: 403, contentType: 'text/html' });
+  } } });
+  try {
+    assert.equal(await h.fetchOneBotImage({ kind: 'sticker', url: 'https://example.com/a?key=synthetic-private-url' }), null);
+    const log = fss.readFileSync(path.join(h.temp, 'state', 'bridge.log'), 'utf8');
+    assert.match(log, /cdn stage=http http=403 contentType=text\/html/);
+    assert.doesNotMatch(log, /synthetic-private/);
+  } finally { await h.close(); }
+});
+
+test('video download timeout identifies its phase and preserves visual processing when optional audio fails', async () => {
+  const source = { type: 'link', url: 'https://www.bilibili.com/video/BV1xx411c7mD' };
+  const timeout = () => Object.assign(Error('synthetic-private-url'), { name: 'TimeoutError' });
+  let failVideo = true;
+  const stages = [];
+  const provider = new BridgeMediaProvider({
+    engine: { storyboard: async (bytes, _input, { deadline, audioStatus }) => {
+      assert.equal(bytes.toString(), 'video');
+      assert.ok(deadline > Date.now() && deadline <= Date.now() + 170000);
+      assert.equal(audioStatus, 'failed');
+      return { content: [{ type: 'text', text: '{}' }] };
+    } },
+    fetchImpl: async (url, { signal } = {}, limits = {}) => {
+      assert.ok(signal);
+      if (url.includes('/view?')) return Response.json({ code: 0, data: { cid: 10, duration: 30 } });
+      if (url.includes('/playurl?')) return Response.json({ code: 0, data: { dash: {
+        video: [{ codecid: 7, bandwidth: 1000, baseUrl: 'https://cdn.bilivideo.com/video' }],
+        audio: [{ bandwidth: 1000, baseUrl: 'https://cdn.bilivideo.com/audio' }],
+      } } });
+      if (url.includes('/x/player/v2')) return new Response('synthetic-private-body', { status: 503 });
+      stages.push(limits.timeoutMs);
+      if (failVideo || url.endsWith('/audio')) throw timeout();
+      return new Response('video');
+    },
+  });
+  await assert.rejects(provider.storyboard(source), error => {
+    const detail = mediaFailure(error);
+    assert.equal(detail.phase, 'video_download');
+    assert.equal(detail.code, 'MEDIA_TIMEOUT');
+    assert.equal(detail.budgetMs, 90000);
+    assert.doesNotMatch(JSON.stringify(detail), /synthetic-private/);
+    return true;
+  });
+  failVideo = false;
+  const result = JSON.parse((await provider.storyboard(source)).content[0].text);
+  assert.equal(result.subtitleDiagnostic.status, 503);
+  assert.equal(result.subtitleDiagnostic.phase, 'subtitle_download');
+  assert.equal(result.audioDiagnostic.phase, 'audio_download');
+  assert.ok(stages.at(-1) <= 25000);
 });

@@ -26,7 +26,7 @@ dns.promises.lookup = async (host) => {
 let fetchModule;
 try { fetchModule = await import('../src/safe-fetch.js'); }
 finally { dns.promises.lookup = originalLookup; }
-const { isPrivateIp, safeFetch, safeFetchBuffer, validateFetchUrl } = fetchModule;
+const { isPrivateIp, safeFetch, safeFetchBuffer, validateFetchUrl, imageFetchDiagnostic } = fetchModule;
 
 function mockTransport(t, scripts) {
   const requests = [];
@@ -185,6 +185,20 @@ test('image byte limits and signatures are checked', async (t) => {
   await assert.rejects(safeFetchBuffer('http://93.184.216.34/', 11), /大小限制/);
   assert.equal(responses[1].destroyed, true);
   await assert.rejects(safeFetchBuffer('http://93.184.216.34/'), /不是有效图片/);
+});
+
+test('image diagnostics distinguish HTTP, signature and transport without reflecting URLs or response bodies', async t => {
+  mockTransport(t, [
+    { status: 403, headers: { 'content-type': 'text/html; token=synthetic-secret' }, body: 'synthetic-body' },
+    { headers: { 'content-type': 'application/json' }, body: 'synthetic-body' },
+    { failWith: 'synthetic-secret' },
+  ]);
+  for (const expected of ['stage=http http=403 contentType=text/html', 'stage=signature http=200 contentType=application/json', 'stage=transport']) {
+    await assert.rejects(safeFetchBuffer('http://93.184.216.34/?token=synthetic-secret'), error => {
+      assert.equal(imageFetchDiagnostic(error), expected);
+      return true;
+    });
+  }
 });
 
 test('text and image requests have a total deadline despite continuous incoming data', async (t) => {

@@ -25,7 +25,7 @@ export function imageTiles({ width, height }) {
   });
 }
 
-export async function cropImageTiles(buffer, tiles, { crop, signal } = {}) {
+export async function cropImageTiles(buffer, tiles, { crop, signal, ffmpeg = mediaPaths().ffmpeg } = {}) {
   if (!tiles.length) return [];
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'qq-image-tiles-'));
   const deadline = Date.now() + 40000;
@@ -41,7 +41,7 @@ export async function cropImageTiles(buffer, tiles, { crop, signal } = {}) {
         const remaining = deadline - Date.now();
         if (remaining <= 0) throw new Error('裁切时间预算已用完');
         const geometry = [tile.width, tile.height, tile.x, tile.y].join(':');
-        const data = crop ? await crop(input, tile) : (await run(mediaPaths().ffmpeg, [
+        const data = crop ? await crop(input, tile) : (await run(ffmpeg, [
           '-v', 'error', '-nostdin', '-protocol_whitelist', 'file,pipe', '-noautorotate', '-threads', '1', '-i', input,
           '-frames:v', '1', '-vf', 'format=rgb24,crop=' + geometry, '-c:v', 'mjpeg', '-q:v', '3', '-threads', '1',
           '-f', 'image2pipe', 'pipe:1',

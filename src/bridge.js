@@ -47,7 +47,7 @@ import { mdToPlain, splitForQQ, truncateText, truncateTextTail } from './md-to-p
 import { SENSITIVE_RE } from './sensitive.js';
 import { looksLikeUnfinished } from './v2-wait.js';
 import { compactModelMessage } from './qq-model-view.js';
-import { safeFetchBuffer, safeFetchBytes, looksLikeImageBuffer } from './safe-fetch.js';
+import { safeFetchBuffer, safeFetchBytes, looksLikeImageBuffer, imageFetchDiagnostic } from './safe-fetch.js';
 import { AUDIO_EXTS, cleanupTemp, describeAudio, formatBytes, formatDuration, inspectAudio, listAudioFiles, parseTargetKey, processAudioVolume, resolveAudioProcessing, resolveAudioSource, safeJoinLibrary } from './send-voice-lib.js';
 import { discoverSnowLumaConnection, persistSnowLumaEndpoint, persistToken } from './snowluma-conn.js';
 import { hardenDir, manualDirCommand } from './state-acl.mjs';
@@ -1533,7 +1533,8 @@ async function main() {
     return permit;
   }
   const contentServices = new ContentServiceRuntime({ services: cfg.framework?.services ?? [], permissions: extensionPermissions,
-    mediaStore: frameworkMedia, readSource: readFrameworkSource, beforeExecute: ({ key, source, service }) => source ? mediaUsage(key, source, service.id) : null });
+    mediaStore: frameworkMedia, readSource: readFrameworkSource, beforeExecute: ({ key, source, service }) => source ? mediaUsage(key, source, service.id) : null,
+    onMediaFailure: (serviceId, diagnostic) => log(`[media] ${serviceId} ${JSON.stringify(diagnostic)}`) });
   const workingMemory = new WorkingMemory(path.join(STATE_DIR, 'working-memory'), {
     getFreshness: () => cfg.socialV2?.workingMemory ?? {},
     getReadThroughSeq: key => socialV2.conversations.get(key)?.lastReadThroughSeq || 0,
@@ -1591,7 +1592,11 @@ async function main() {
     const deferred = tiles.filter(tile => !saved.some(item => item.index === tile.index && item.summary));
     job.tileLayout = tiles;
     job.parts = job.parts.filter(part => part !== original);
-    job.tiles = await cropImageTiles(buffer, deferred, { signal });
+    const transport = cfg.framework?.services?.find(service => service.id === 'media.storyboard')?.transport;
+    const providerFfmpeg = transport?.type === 'stdio' && Array.isArray(transport.args)
+      ? transport.args.find(arg => typeof arg === 'string' && arg.startsWith('--ffmpeg='))?.slice('--ffmpeg='.length) : '';
+    const ffmpeg = process.env.FFMPEG_PATH || providerFfmpeg || voiceCfg().ffmpegPath || undefined;
+    job.tiles = await cropImageTiles(buffer, deferred, { signal, ffmpeg });
     job.parts.unshift(...job.tiles.filter(tile => tile.data).map(tile => ({
       type: 'image', mediaType: 'image/jpeg', data: tile.data.toString('base64'),
       tile: { index: tile.index, x: tile.x, y: tile.y, width: tile.width, height: tile.height },
@@ -5669,8 +5674,13 @@ async function main() {
             const tileSourceId = url.searchParams.get('tileSourceId');
             if (tileSourceId) {
               if (!req.headers['x-agent-token'] || !v2ToolEnabled('getImages')) throw frameworkError('读取图片分片需要当前会话的看图权限', 403);
-              const media = workingMemory.get(key).media.find(item => item.sourceId === tileSourceId);
-              if (!media?.tiles || !contentSources.get(key, tileSourceId)) throw frameworkError('未找到当前会话的图片分片', 404);
+              const state = workingMemory.get(key), source = contentSources.get(key, tileSourceId);
+              const media = state.media.find(item => item.sourceId === tileSourceId);
+              if (!source || !['image', 'sticker'].includes(source.type)
+                || !(media?.tiles || media?.tilingRequested)
+                || !state.messages.some(message => message.media.some(ref => ref.sourceId === tileSourceId))) {
+                throw frameworkError('未找到当前会话的图片来源', 404);
+              }
               const settings = { tileSourceId };
               let evidence = await prepareObservationV2(key, { ...settings, retryTiles: url.searchParams.get('retryTiles') === 'true' });
               if (!evidence.parts.length) {
@@ -7853,7 +7863,16 @@ async function main() {
               const records = workingMemory.get(key).messages;
               const record = records.find(m => m.messageId === messageId) || records.find(m => String(m.seq) === messageId);
               const refs = (record?.media || []).filter(c => ['image', 'sticker'].includes(c.type)).slice(offset);
-              for (const image of images) if (image.data && refs[image.index - 1]) noteWorkingMediaEvidence(key, refs[image.index - 1].sourceId, '已通过看图工具提供图片证据。');
+              for (const image of images) {
+                const sourceId = refs[image.index - 1]?.sourceId;
+                if (!image.data || !sourceId) continue;
+                const size = getImageDimensions(Buffer.from(image.data, 'base64'));
+                if (size && Math.max(size.width, size.height) > IMAGE_SIDE_LIMIT && v2ToolEnabled('contextQuery')) {
+                  workingMemory.media(key, sourceId, { tilingRequested: true });
+                  image.text = `原图单边超限。请用 qq_working_memory read，input:{tileSourceId:"${sourceId}"} 分批读取并合并。`;
+                  delete image.data;
+                } else noteWorkingMediaEvidence(key, sourceId, '已通过看图工具提供图片证据。');
+              }
             }
             sendJson({ ok: true, messageId, media, images: images.map(i => ({ ...i, index: i.index + offset })), total: allMedia.length, offset, nextOffset: !images.some(i => i.quotaTimeout) && offset + media.length < allMedia.length ? offset + media.length : null, partial: images.some(i => i.quotaTimeout) || offset + media.length < allMedia.length, note: images.some(i => i.quotaTimeout) ? '额度等待5分钟超时，按已取得证据回应，未读取部分保持未知。' : 'nextOffset 非空时用该 offset 继续读取剩余图片；已完成结果保留，不从头重读。' });
           } catch (error) {
@@ -8610,9 +8629,9 @@ async function main() {
           const fetched = await safeFetchBuffer(url, MAX_MEDIA_BYTES);
           const accepted = acceptImageBuffer(fetched.buffer, `${label} URL `);
           if (accepted) return { ...accepted, mimeType: accepted.mimeType || mimeFromUrl(url) };
-          failures.push(`${url} 不是有效图片`);
+          failures.push(`cdn ${imageFetchDiagnostic({ ...fetched, imageStage: 'validation' })}`);
         } catch (error) {
-          failures.push(`${url}: ${error?.message ?? error}`);
+          failures.push(`cdn ${imageFetchDiagnostic(error)}`);
         }
       }
       return null;
@@ -8630,7 +8649,9 @@ async function main() {
           if (base64.length * 3 / 4 <= MAX_MEDIA_BYTES) {
             const accepted = acceptImageBuffer(Buffer.from(base64, 'base64'), 'get_image 返回的图片');
             if (accepted) return accepted;
+            failures.push('gateway-base64 stage=validation');
           } else {
+            failures.push('gateway-base64 stage=size');
             log(`get_image 返回的图片 base64 超限，已跳过（${Math.round(base64.length * 3 / 4 / 1024)}KB）`);
           }
         }
@@ -8639,8 +8660,9 @@ async function main() {
             const fetched = await safeFetchBuffer(String(obj.url), MAX_MEDIA_BYTES);
             const accepted = acceptImageBuffer(fetched.buffer, 'get_image URL 图片');
             if (accepted) return { ...accepted, mimeType: accepted.mimeType || mimeFromUrl(obj.url) };
+            failures.push(`gateway-url ${imageFetchDiagnostic({ ...fetched, imageStage: 'validation' })}`);
           } catch (error) {
-            failures.push(`get_image url: ${error?.message ?? error}`);
+            failures.push(`gateway-url ${imageFetchDiagnostic(error)}`);
           }
         }
         if (typeof obj.file === 'string' && !obj.file.startsWith('base64://') && fs.existsSync(obj.file) && isSafeLocalMediaPath(obj.file)) {
@@ -8650,10 +8672,11 @@ async function main() {
           } else {
             const accepted = acceptImageBuffer(fs.readFileSync(obj.file), '本地图片');
             if (accepted) return accepted;
+            failures.push('gateway-file stage=validation');
           }
         }
       } catch (error) {
-        failures.push(`get_image: ${error?.message ?? error}`);
+        failures.push(`gateway ${imageFetchDiagnostic(error)}`);
       }
       return null;
     };
@@ -8682,14 +8705,15 @@ async function main() {
             const fetched = await safeFetchBuffer(String(face.url), MAX_MEDIA_BYTES);
             const accepted = acceptImageBuffer(fetched.buffer, '表情图片');
             if (accepted) return { ...accepted, mimeType: accepted.mimeType || mimeFromUrl(face.url), text: desc ? `[表情:${desc}]` : '' };
+            log(`[media] 表情图片失败 face-url ${imageFetchDiagnostic({ ...fetched, imageStage: 'validation' })}`);
           } catch (error) {
-            log(`表情图片抓取失败: ${error?.message ?? error}`);
+            log(`[media] 表情图片失败 face-url ${imageFetchDiagnostic(error)}`);
           }
         }
         return { text: desc ? `[表情:${desc}]` : fallbackText };
       }
     } catch (error) {
-      log(`fetchFaceEntity 失败: ${error?.message ?? error}`);
+      log(`[media] 表情信息失败 face-gateway ${imageFetchDiagnostic(error)}`);
     }
     return { text: fallbackText };
   }

@@ -5,6 +5,13 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 export const MAX_MEDIA_BYTES = 8 * 1024 * 1024;
+export const VIDEO_BUDGET_MS = 170000;
+export const mediaError = (code, message, detail) => Object.assign(new Error(message), { code, ...detail });
+export function remainingMediaBudget(deadline, phase, limit) {
+  const remaining = Math.min(limit, deadline - Date.now());
+  if (remaining < 1) throw mediaError('MEDIA_TIMEOUT', '媒体处理时间预算已用完', { phase });
+  return remaining;
+}
 const repo = fileURLToPath(new URL('..', import.meta.url));
 export function mediaPaths() {
   const root = path.resolve(repo, '../media-runtime-fast/node_modules');
@@ -13,24 +20,32 @@ export function mediaPaths() {
     ffprobe: process.env.FFPROBE_PATH || (process.platform === 'win32' ? path.join(root, '@ffprobe-installer/win32-x64/ffprobe.exe') : 'ffprobe'),
   };
 }
-export function runMedia(binary, args, { timeoutMs = 20000, maxOutput = 2 * 1024 * 1024, signal } = {}) {
+export function runMedia(binary, args, { timeoutMs = 20000, maxOutput = 2 * 1024 * 1024, signal, phase } = {}) {
   return new Promise((resolve, reject) => {
+    const startedAt = Date.now();
     const controller = new AbortController();
-    const abort = () => controller.abort();
+    const failure = (code, message) => mediaError(code, message, { phase, elapsedMs: Date.now() - startedAt, budgetMs: timeoutMs });
+    const abort = () => controller.abort(failure('MEDIA_CANCELLED', '媒体处理已取消'));
     signal?.addEventListener('abort', abort, { once: true }); if (signal?.aborted) abort();
-    const timer = setTimeout(abort, timeoutMs);
+    const timer = setTimeout(() => controller.abort(failure('MEDIA_TIMEOUT', '媒体处理超时')), timeoutMs);
     let child;
     try { child = spawn(binary, args, { windowsHide: true, signal: controller.signal, stdio: ['ignore', 'pipe', 'pipe'] }); }
-    catch { clearTimeout(timer); signal?.removeEventListener('abort', abort); reject(Error('媒体运行时不可执行')); return; }
-    const stdout = []; const stderr = []; let bytes = 0, spawnError;
-    child.stdout.on('data', chunk => { bytes += chunk.length; if (bytes > maxOutput) abort(); else stdout.push(chunk); });
-    child.stderr.on('data', chunk => { if (stderr.reduce((n, b) => n + b.length, 0) < 4096) stderr.push(chunk); });
+    catch { clearTimeout(timer); signal?.removeEventListener('abort', abort); reject(failure('MEDIA_RUNTIME_MISSING', '媒体运行时不可执行')); return; }
+    const stdout = []; let bytes = 0, spawnError;
+    child.stdout.on('data', chunk => {
+      bytes += chunk.length;
+      if (bytes > maxOutput) controller.abort(failure('MEDIA_OUTPUT_LIMIT', '媒体处理输出超过上限'));
+      else stdout.push(chunk);
+    });
+    child.stderr.resume();
     const cleanup = () => { clearTimeout(timer); signal?.removeEventListener('abort', abort); };
     child.once('error', error => { spawnError = error; });
     child.once('close', code => {
       cleanup();
-      if (spawnError?.code === 'ENOENT') reject(Error('媒体运行时尚未安装'));
-      else if (code !== 0 || controller.signal.aborted || spawnError) reject(Error('媒体处理取消、超时或格式不受支持'));
+      if (controller.signal.aborted) reject(controller.signal.reason);
+      else if (spawnError) reject(failure('MEDIA_RUNTIME_MISSING', '媒体运行时不可用'));
+      else if (phase === 'storyboard' && code === 124) reject(failure('MEDIA_TIMEOUT', '分镜处理超时'));
+      else if (code !== 0) reject(failure('MEDIA_PROCESSING_FAILED', '媒体格式不受支持或子进程退出'));
       else resolve(Buffer.concat(stdout).toString('utf8'));
     });
   });
@@ -96,8 +111,9 @@ export class LocalMediaEngine {
       if (path.dirname(directory) === path.resolve(this.temporaryRoot) && path.basename(directory).startsWith('qq-media-')) await fs.rm(directory, { recursive: true, force: true });
     }
   }
-  async probe(file) {
-    const raw = await runMedia(this.ffprobe, ['-v', 'error', '-protocol_whitelist', 'file,pipe', '-show_entries', 'format=duration:stream=codec_type,width,height,duration,nb_frames,avg_frame_rate,r_frame_rate', '-of', 'json', file]);
+  async probe(file, deadline = Date.now() + 20000) {
+    const raw = await runMedia(this.ffprobe, ['-v', 'error', '-protocol_whitelist', 'file,pipe', '-show_entries', 'format=duration:stream=codec_type,width,height,duration,nb_frames,avg_frame_rate,r_frame_rate', '-of', 'json', file],
+      { timeoutMs: remainingMediaBudget(deadline, 'probe', 20000), phase: 'probe' });
     const result = JSON.parse(raw);
     const video = result.streams?.find(s => s.codec_type === 'video');
     const duration = Number(result.format?.duration || video?.duration || 0.1);
@@ -106,19 +122,20 @@ export class LocalMediaEngine {
     const frameRate = rational(video?.avg_frame_rate) || rational(video?.r_frame_rate) || Number(video?.nb_frames) / duration || 25;
     return { duration, width: video?.width, height: video?.height, frameRate, hasVideo: !!video, hasAudio: !!result.streams?.some(s => s.codec_type === 'audio') };
   }
-  async transcript(buffer, input = {}) {
+  async transcript(buffer, input = {}, { deadline = Date.now() + 150000 } = {}) {
     const start = input.startSeconds ?? 0, seconds = input.durationSeconds ?? 120;
     const segmentSeconds = input.segmentSeconds ?? 30;
     if (!Number.isFinite(segmentSeconds) || segmentSeconds < 5 || segmentSeconds > 60) throw Error('segmentSeconds 须为5–60秒');
     if (!Number.isFinite(start) || start < 0 || !Number.isFinite(seconds) || seconds < 1 || seconds > 180) throw Error('转写时间范围无效，单次最多 180 秒');
     await fs.access(path.join(this.asrModel, 'model.int8.onnx'));
     return this.job(buffer, async ({ directory, file }) => {
-      const info = await this.probe(file);
+      const info = await this.probe(file, deadline);
       if (!info.hasAudio || start >= info.duration) throw Error('媒体没有音轨或起始时间超出范围');
-      const end = Math.min(start + seconds, info.duration), segments = [], deadline = Date.now() + 130000;
+      const end = Math.min(start + seconds, info.duration), segments = [];
+      const segmentDeadline = Math.min(deadline, Date.now() + 130000);
       let failed = false;
       for (let position = start; position < end; position += segmentSeconds) {
-        try { segments.push(await this.recognizeSegment(file, directory, position, Math.min(end, position + segmentSeconds), deadline)); }
+        try { segments.push(await this.recognizeSegment(file, directory, position, Math.min(end, position + segmentSeconds), segmentDeadline)); }
         catch (error) { if (!segments.length) throw error; failed = true; break; }
       }
       const coveredEnd = segments.at(-1).end;
@@ -132,11 +149,12 @@ export class LocalMediaEngine {
     });
   }
   async recognizeSegment(file, directory, start, end, deadline) {
-    const remaining = () => { const ms = deadline - Date.now(); if (ms <= 0) throw Error('分段识别超时'); return ms; };
     const wav = path.join(directory, 'audio.f32');
     await runMedia(this.ffmpeg, ['-v', 'error', '-nostdin', '-protocol_whitelist', 'file,pipe', '-ss', String(start), '-i', file,
-      '-t', String(end - start), '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_f32le', '-f', 'f32le', '-threads', '1', '-y', wav], { timeoutMs: Math.min(20000, remaining()) });
-    const raw = await runMedia(process.execPath, [fileURLToPath(new URL('./media-asr-worker.mjs', import.meta.url)), this.asrModule, this.asrModel, wav], { timeoutMs: remaining() });
+      '-t', String(end - start), '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_f32le', '-f', 'f32le', '-threads', '1', '-y', wav],
+      { timeoutMs: remainingMediaBudget(deadline, 'audio_extract', 20000), phase: 'audio_extract' });
+    const raw = await runMedia(process.execPath, [fileURLToPath(new URL('./media-asr-worker.mjs', import.meta.url)), this.asrModule, this.asrModel, wav],
+      { timeoutMs: remainingMediaBudget(deadline, 'transcribe', 130000), phase: 'transcribe' });
     const text = String(JSON.parse(raw).text || '');
     return { start, end, text: text.slice(0, 12000), ...(text.length > 12000 ? { textTruncated: true } : {}) };
   }

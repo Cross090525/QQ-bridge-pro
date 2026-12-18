@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { frameworkError, publicContentUrl } from './content.mjs';
 import { ExtensionPermissions, permissionDigest } from './permissions.mjs';
 import { RegisteredServiceTransport, normalizeServiceTransport } from './service-transport.mjs';
+import { mediaFailure, MEDIA_FAILURE_MESSAGES } from '../core/media-diagnostics.mjs';
 
 const own = (object, key) => Object.prototype.hasOwnProperty.call(object ?? {}, key);
 function normalizeInputSchema(schema = {}) {
@@ -84,12 +85,14 @@ export function mapServiceArguments(template, source, input, depth = 0) {
 }
 
 export class ContentServiceRuntime {
-  constructor({ services = [], permissions = new ExtensionPermissions(), mediaStore, readSource, fetchImpl = globalThis.fetch, beforeExecute = () => null } = {}) {
+  constructor({ services = [], permissions = new ExtensionPermissions(), mediaStore, readSource, fetchImpl = globalThis.fetch,
+    beforeExecute = () => null, onMediaFailure = () => {} } = {}) {
     this.services = normalizeServices(services);
     this.permissions = permissions;
     this.mediaStore = mediaStore;
     this.readSource = readSource;
     this.beforeExecute = beforeExecute;
+    this.onMediaFailure = onMediaFailure;
     this.transport = new RegisteredServiceTransport({ fetchImpl });
     this.connections = this.transport.connections;
     this.cache = new Map();
@@ -137,6 +140,7 @@ export class ContentServiceRuntime {
     checkPermit();
     if (this.inflight.has(signature) || this.inflight.size >= 4) { permit.finish('busy'); throw frameworkError('识别服务繁忙，请稍后重试', 429); }
     let expired = false;
+    const startedAt = Date.now();
     let timer;
     const check = () => { if (expired) throw frameworkError('服务调用已超时', 504); checkPermit(); usage?.check(); };
     const promise = Promise.race([
@@ -155,6 +159,11 @@ export class ContentServiceRuntime {
       return result;
     } catch (error) {
       permit.finish(error?.statusCode === 403 ? 'revoked' : 'failed');
+      if (error?.mediaDiagnostic) this.onMediaFailure(service.id, error.mediaDiagnostic);
+      else if (/^(media|bilibili)\./.test(service.id)
+        && (error?.statusCode === 504 || error?.name === 'TimeoutError' || error?.code === -32001)) {
+        this.onMediaFailure(service.id, mediaFailure({ code: 'MEDIA_TIMEOUT', phase: 'service', elapsedMs: Date.now() - startedAt, budgetMs: service.timeoutMs }));
+      }
       if (error?.statusCode) throw error;
       if (error?.name === 'TimeoutError' || error?.code === -32001) throw frameworkError('内容服务超时', 504);
       throw frameworkError('内容服务调用失败，请检查服务配置或服务日志', 502);
@@ -174,12 +183,13 @@ export class ContentServiceRuntime {
       // provider error strings (which may contain signed URLs or credentials).
       let detail;
       try { detail = JSON.parse(raw.content?.find(block => block.type === 'text')?.text); } catch {}
-      const reasons = { MEDIA_DOWNLOAD_LIMIT: '该视频超过下载体积上限', MEDIA_DURATION_LIMIT: '该视频时长超过支持范围',
-        MEDIA_NO_VIDEO_TRACK: '该视频没有受支持的纯视频轨', MEDIA_FRAME_DECODE: '所选时间点未能解码出完整画面',
-        MEDIA_PROCESSING_FAILED: '媒体处理失败，请检查网络、登录状态和解码运行时' };
-      if (detail?.protocol === 'qq-bridge.media-error/v1' && Object.hasOwn(reasons, detail.code)) {
-        const limit = detail.code === 'MEDIA_DOWNLOAD_LIMIT' && Number.isSafeInteger(detail.limitMiB) && detail.limitMiB >= 1 && detail.limitMiB <= 128 ? `（${detail.limitMiB} MiB）` : '';
-        throw frameworkError(`内容服务处理失败 [${detail.code}]：${reasons[detail.code]}${limit}`, 502);
+      if (detail?.protocol === 'qq-bridge.media-error/v1' && Object.hasOwn(MEDIA_FAILURE_MESSAGES, detail.code)) {
+        const diagnostic = mediaFailure(detail);
+        const { code, phase, status, elapsedMs, limitMiB } = diagnostic;
+        const context = [phase, status && `HTTP ${status}`, elapsedMs !== undefined && `${elapsedMs} ms`, limitMiB && `${limitMiB} MiB`].filter(Boolean);
+        const extra = context.length ? `（${context.join('，')}）` : '';
+        throw Object.assign(frameworkError(`内容服务处理失败 [${code}]：${MEDIA_FAILURE_MESSAGES[code]}${extra}`, code === 'MEDIA_TIMEOUT' ? 504 : 502),
+          { mediaDiagnostic: diagnostic });
       }
       throw frameworkError('内容服务处理失败', 502);
     }

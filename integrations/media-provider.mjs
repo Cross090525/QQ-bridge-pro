@@ -1,16 +1,12 @@
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { bilibiliFetch, bilibiliNetworkHost } from './media-network.mjs';
-import { decodeSource } from './media-engine.mjs';
+import { decodeSource, mediaError, remainingMediaBudget, VIDEO_BUDGET_MS } from './media-engine.mjs';
 import { StoryboardMediaEngine, validateStoryboardInput } from './storyboard-engine.mjs';
+import { mediaFailure } from '../src/core/media-diagnostics.mjs';
+export { mediaFailure };
 
 export const MAX_BILIBILI_VIDEO_BYTES = 96 * 1024 * 1024;
-const mediaError = (code, message) => Object.assign(new Error(message), { code });
-export function mediaFailure(error) {
-  const allowed = ['MEDIA_DOWNLOAD_LIMIT', 'MEDIA_DURATION_LIMIT', 'MEDIA_NO_VIDEO_TRACK', 'MEDIA_FRAME_DECODE'];
-  const code = allowed.includes(error?.code) ? error.code : 'MEDIA_PROCESSING_FAILED';
-  return { protocol: 'qq-bridge.media-error/v1', code, ...(code === 'MEDIA_DOWNLOAD_LIMIT' ? { limitMiB: error.limitMiB || 96 } : {}) };
-}
 export function bilibiliSourceUrl(source) {
   const url = new URL(source?.url);
   if (source?.type !== 'link' || url.protocol !== 'https:' || url.username || url.password || url.port && url.port !== '443'
@@ -24,16 +20,32 @@ export class BridgeMediaProvider {
   constructor({ engine = new StoryboardMediaEngine(), fetchImpl = bilibiliFetch, sessdata = '' } = {}) {
     this.engine = engine; this.fetch = fetchImpl; this.sessdata = sessdata;
   }
-  async bvid(source) {
+  async request(url, options, deadline, phase, { maxBytes, limit = 20000 } = {}) {
+    const startedAt = Date.now(), budgetMs = remainingMediaBudget(deadline, phase, limit);
+    const signal = AbortSignal.timeout(budgetMs);
+    try {
+      const response = await this.fetch(url, { ...options, signal }, { maxBytes, timeoutMs: budgetMs });
+      signal.throwIfAborted();
+      if (!response.ok) throw mediaError('MEDIA_HTTP_ERROR', '上游媒体请求失败', { status: response.status });
+      return response;
+    } catch (error) {
+      const timeout = signal.aborted || ['TimeoutError', 'AbortError'].includes(error?.name);
+      throw mediaError(timeout ? 'MEDIA_TIMEOUT' : error?.code || 'MEDIA_PROCESSING_FAILED',
+        timeout ? '上游媒体请求超时' : '上游媒体请求失败',
+        { phase, budgetMs, elapsedMs: Date.now() - startedAt, status: error?.status, limitMiB: error?.limitMiB });
+    }
+  }
+  async bvid(source, deadline) {
     const url = bilibiliSourceUrl(source);
-    const resolved = url.hostname === 'b23.tv' ? new URL((await this.fetch(url.href)).url) : url;
+    const resolved = url.hostname === 'b23.tv' ? new URL((await this.request(url.href, {}, deadline, 'link')).url) : url;
     return /^\/video\/(BV[A-Za-z0-9]{10})\/?$/.exec(bilibiliSourceUrl({ type: 'link', url: resolved.href }).pathname)?.[1]
       || (() => { throw Error('B站短链未跳转到视频页'); })();
   }
-  async json(url) {
-    const response = await this.fetch(url, { headers: this.sessdata ? { cookie: `SESSDATA=${this.sessdata}` } : {} });
-    if (!response.ok) throw Error('B站接口不可用');
-    const data = await response.json(); if (data.code !== 0) throw Error('B站接口不可用、需要登录或受到风控');
+  async json(url, deadline, phase = 'metadata') {
+    const response = await this.request(url, { headers: this.sessdata ? { cookie: `SESSDATA=${this.sessdata}` } : {} }, deadline, phase);
+    let data;
+    try { data = await response.json(); } catch {}
+    if (data?.code !== 0 || !data.data) throw mediaError('MEDIA_PROCESSING_FAILED', 'B站接口不可用、需要登录或受到风控', { phase });
     return data.data;
   }
   mediaAddress(values) {
@@ -42,50 +54,57 @@ export class BridgeMediaProvider {
     });
     if (!address) throw Error('没有受支持的官方CDN直链'); return address;
   }
-  async download(track, maxBytes, duration) {
-    if (track.bandwidth && track.bandwidth * duration / 8 > maxBytes || track.size > maxBytes) throw Object.assign(mediaError('MEDIA_DOWNLOAD_LIMIT', '媒体预计超限'), { limitMiB: maxBytes / 1048576 });
+  async download(track, maxBytes, duration, deadline, phase) {
+    const limitMiB = maxBytes / 1048576;
+    if (track.bandwidth && track.bandwidth * duration / 8 > maxBytes || track.size > maxBytes) throw mediaError('MEDIA_DOWNLOAD_LIMIT', '媒体预计超限', { phase, limitMiB });
     const address = this.mediaAddress([track.baseUrl, track.base_url, track.url, ...(track.backupUrl || track.backup_url || [])]);
-    const response = await this.fetch(address, { headers: { referer: 'https://www.bilibili.com/' } }, { maxBytes, timeoutMs: 90000 });
-    if (!response.ok) throw Error('媒体下载失败');
+    const response = await this.request(address, { headers: { referer: 'https://www.bilibili.com/' } }, deadline, phase, { maxBytes, limit: 90000 });
     const bytes = Buffer.from(await response.arrayBuffer());
-    if (bytes.length > maxBytes) throw Object.assign(mediaError('MEDIA_DOWNLOAD_LIMIT', '媒体超过体积上限'), { limitMiB: maxBytes / 1048576 });
+    if (bytes.length > maxBytes) throw mediaError('MEDIA_DOWNLOAD_LIMIT', '媒体超过体积上限', { phase, limitMiB });
     return bytes;
   }
-  async subtitles(bvid, cid) {
-    const player = await this.json(`https://api.bilibili.com/x/player/v2?bvid=${bvid}&cid=${cid}`);
+  async subtitles(bvid, cid, deadline) {
+    const player = await this.json(`https://api.bilibili.com/x/player/v2?bvid=${bvid}&cid=${cid}`, deadline, 'subtitle_download');
     const tracks = player.subtitle?.subtitles ?? [];
     const track = tracks.find(s => /zh/.test(s.lan)) ?? tracks[0];
     if (!track?.subtitle_url) return undefined;
     const url = new URL(track.subtitle_url, 'https://www.bilibili.com');
     if (url.protocol !== 'https:' || !bilibiliNetworkHost(url.hostname)) throw Error('字幕域名不受支持');
-    const response = await this.fetch(url.href, {}, { maxBytes: 2 * 1024 * 1024, timeoutMs: 15000 });
-    if (!response.ok) throw Error('字幕下载失败');
+    const response = await this.request(url.href, {}, deadline, 'subtitle_download', { maxBytes: 2 * 1024 * 1024, limit: 15000 });
     const data = await response.json();
     return Array.isArray(data.body) && data.body.length ? data.body.map(s => ({ start: s.from, end: s.to, text: String(s.content ?? '') })) : undefined;
   }
   async storyboard(source, rawInput = {}) {
-    const input = validateStoryboardInput(rawInput), bvid = await this.bvid(source);
-    const info = await this.json(`https://api.bilibili.com/x/web-interface/view?bvid=${bvid}`);
-    if (!Number.isSafeInteger(info.cid) || !Number.isFinite(info.duration) || info.duration <= 0 || info.duration > 1800) throw mediaError('MEDIA_DURATION_LIMIT', '视频超过30分钟或元数据无效');
-    const play = await this.json(`https://api.bilibili.com/x/player/playurl?bvid=${bvid}&cid=${info.cid}&qn=32&fnval=16&fnver=0&fourk=0`);
+    const deadline = Date.now() + VIDEO_BUDGET_MS;
+    const input = validateStoryboardInput(rawInput), bvid = await this.bvid(source, deadline);
+    const info = await this.json(`https://api.bilibili.com/x/web-interface/view?bvid=${bvid}`, deadline);
+    if (!Number.isSafeInteger(info.cid) || !Number.isFinite(info.duration) || info.duration <= 0 || info.duration > 1800) throw mediaError('MEDIA_DURATION_LIMIT', '视频超过30分钟或元数据无效', { phase: 'metadata' });
+    const play = await this.json(`https://api.bilibili.com/x/player/playurl?bvid=${bvid}&cid=${info.cid}&qn=32&fnval=16&fnver=0&fourk=0`, deadline);
     const tracks = (play.dash?.video || []).filter(t => t.codecid === 7 && t.bandwidth > 0)
       .sort((a, b) => (b.height || 0) - (a.height || 0) || a.bandwidth - b.bandwidth);
     const affordable = tracks.filter(t => (!t.height || t.height <= 720) && t.bandwidth * info.duration / 8 <= MAX_BILIBILI_VIDEO_BYTES);
     const track = affordable[0] ?? tracks.at(-1) ?? (play.durl?.length === 1 ? play.durl[0] : null);
-    if (!track) throw mediaError('MEDIA_NO_VIDEO_TRACK', '没有可用视频轨');
-    const bytes = await this.download(track, MAX_BILIBILI_VIDEO_BYTES, info.duration);
-    const transcriptSegments = await this.subtitles(bvid, info.cid).catch(() => undefined);
+    if (!track) throw mediaError('MEDIA_NO_VIDEO_TRACK', '没有可用视频轨', { phase: 'metadata' });
+    const bytes = await this.download(track, MAX_BILIBILI_VIDEO_BYTES, info.duration, deadline - 30000, 'video_download');
+    const optionalDeadline = Math.min(Date.now() + 25000, deadline - 45000);
+    let subtitleDiagnostic, audioDiagnostic;
+    const transcriptSegments = await this.subtitles(bvid, info.cid, optionalDeadline).catch(error => {
+      subtitleDiagnostic = mediaFailure(error);
+      return undefined;
+    });
     let audioBuffer, audioStatus = 'not_requested';
     if (input.asr !== false && play.dash) {
       const audioTrack = [...(play.dash.audio || [])].sort((a, b) => a.bandwidth - b.bandwidth)[0];
       if (audioTrack) {
-        try { audioBuffer = await this.download(audioTrack, 16 * 1024 * 1024, info.duration); }
-        catch { audioStatus = 'failed'; }
+        try { audioBuffer = await this.download(audioTrack, 16 * 1024 * 1024, info.duration, optionalDeadline, 'audio_download'); }
+        catch (error) { audioStatus = 'failed'; audioDiagnostic = mediaFailure(error); }
       } else audioStatus = 'unavailable';
     }
-    const result = await this.engine.storyboard(bytes, input, { transcriptSegments, audioBuffer, audioStatus });
+    const result = await this.engine.storyboard(bytes, input, { transcriptSegments, audioBuffer, audioStatus, deadline });
     const metadata = JSON.parse(result.content[0].text);
     metadata.bvid = bvid; metadata.title = String(info.title || '').slice(0, 300);
+    if (subtitleDiagnostic) metadata.subtitleDiagnostic = subtitleDiagnostic;
+    if (audioDiagnostic) metadata.audioDiagnostic = audioDiagnostic;
     result.content[0].text = JSON.stringify(metadata);
     return result;
   }

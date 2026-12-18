@@ -208,7 +208,7 @@ function attemptOnce(url, address, limit, binary, budgetMs) {
     const fail = (error, retryable) => settle({ ok: false, error, retryable: retryable === true });
     const done = (result) => settle({ ok: true, result });
     const timer = setTimeout(() => {
-      const error = new Error(`请求超时：${url.hostname}`);
+      const error = Object.assign(new Error(`请求超时：${url.hostname}`), { code: 'ETIMEDOUT' });
       fail(error, true);
       req?.destroy(error);
       response?.destroy();
@@ -274,7 +274,7 @@ function attemptOnce(url, address, limit, binary, budgetMs) {
           if (!binary) { appendText(decoder.write(chunk)); return; }
           size += chunk.length;
           if (size > limit) {
-            fail(new Error(`图片超过大小限制（${limit} 字节）`), false);
+            fail(imageFetchError(`图片超过大小限制（${limit} 字节）`, 'size'), false);
             res.destroy();
             return;
           }
@@ -282,7 +282,7 @@ function attemptOnce(url, address, limit, binary, budgetMs) {
         });
         body.on('end', () => {
           if (settled) return;
-          if (binary) done({ statusCode, buffer: Buffer.concat(chunks) });
+          if (binary) done({ statusCode, buffer: Buffer.concat(chunks), contentType: imageContentType(res.headers['content-type']) });
           else {
             appendText(decoder.end());
             done({ statusCode, body: chunks.join(''), truncated: false });
@@ -290,7 +290,7 @@ function attemptOnce(url, address, limit, binary, budgetMs) {
         });
       });
       req.on('timeout', () => {
-        const error = new Error(`请求超时：${url.hostname}`);
+        const error = Object.assign(new Error(`请求超时：${url.hostname}`), { code: 'ETIMEDOUT' });
         fail(error, true);
         req.destroy(error);
         response?.destroy();
@@ -372,28 +372,48 @@ export function looksLikeImageBuffer(buf) {
   return false;
 }
 
+const IMAGE_CONTENT_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'text/html', 'text/plain', 'application/json', 'application/octet-stream']);
+function imageContentType(header) {
+  const type = String(header || '').split(';', 1)[0].trim().toLowerCase();
+  return IMAGE_CONTENT_TYPES.has(type) ? type : type ? 'other' : 'missing';
+}
+function imageFetchError(message, stage, { statusCode, contentType } = {}) {
+  return Object.assign(new Error(message), { imageStage: stage, statusCode, contentType });
+}
+export function imageFetchDiagnostic(error) {
+  const stage = ['policy', 'http', 'redirect', 'size', 'signature', 'validation', 'timeout'].includes(error?.imageStage)
+    ? error.imageStage : error?.code === 'ETIMEDOUT' ? 'timeout' : 'transport';
+  const status = Number.isInteger(error?.statusCode) && error.statusCode >= 100 && error.statusCode <= 599 ? ` http=${error.statusCode}` : '';
+  const type = error?.contentType ? ` contentType=${imageContentType(error.contentType)}` : '';
+  return `stage=${stage}${status}${type}`;
+}
+
 /** 抓取图片字节并返回 Buffer（带 SSRF 防护，且校验确实为图片）。 */
 export async function safeFetchBuffer(urlString, maxBytes = 8 * 1024 * 1024) {
   validateLimit(maxBytes, 'maxBytes');
   const MAX_REDIRECTS = 5;
-  let { url, addresses } = await validateFetchUrl(urlString);
+  const validate = async value => {
+    try { return await validateFetchUrl(value); }
+    catch (error) { throw imageFetchError(error.message, /域名解析失败|域名没有解析结果/.test(error.message) ? 'transport' : 'policy'); }
+  };
+  let { url, addresses } = await validate(urlString);
   for (let i = 0; i <= MAX_REDIRECTS; i++) {
     const result = await requestOnce(url, addresses, maxBytes, true);
     if ([301, 302, 303, 307, 308].includes(result.statusCode)) {
-      if (!result.redirect) throw new Error(`重定向缺少 Location: ${result.statusCode}`);
+      if (!result.redirect) throw imageFetchError(`重定向缺少 Location: ${result.statusCode}`, 'redirect', result);
       const next = new URL(result.redirect, url).toString();
-      ({ url, addresses } = await validateFetchUrl(next));
+      ({ url, addresses } = await validate(next));
       continue;
     }
     if (result.statusCode < 200 || result.statusCode >= 300) {
-      throw new Error(`图片抓取失败：HTTP ${result.statusCode}`);
+      throw imageFetchError(`图片抓取失败：HTTP ${result.statusCode}`, 'http', result);
     }
     if (!looksLikeImageBuffer(result.buffer)) {
-      throw new Error(`抓取内容不是有效图片（PNG/JPEG/GIF/WebP）`);
+      throw imageFetchError('抓取内容不是有效图片（PNG/JPEG/GIF/WebP）', 'signature', result);
     }
-    return { url: url.toString(), statusCode: result.statusCode, buffer: result.buffer };
+    return { url: url.toString(), statusCode: result.statusCode, contentType: result.contentType, buffer: result.buffer };
   }
-  throw new Error('重定向次数过多，已停止');
+  throw imageFetchError('重定向次数过多，已停止', 'redirect');
 }
 
 /** Bounded binary media download with the same DNS/IP/redirect checks as images. */

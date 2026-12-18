@@ -168,7 +168,7 @@ test('oversize screenshot is cropped at original coordinates and continues witho
   assert.equal(layout.at(-1).y + layout.at(-1).height, dimensions.height);
   const cropCalls = [];
   let fail = true;
-  await fixture(async ({ h, client }) => {
+  await fixture(async ({ h, client, st, baseUrl }) => {
     const receiveImage = (id, name) => h.handleIncoming('group', 456, {
       self_id: 999, message_id: id, user_id: 321, group_id: 456,
       message: [{ type: 'image', data: { url: 'https://example.com/' + name } }],
@@ -176,9 +176,18 @@ test('oversize screenshot is cropped at original coordinates and continues witho
     await receiveImage(80, 'tall.png');
     await receiveImage(81, 'normal.png');
     await h.deliverPrompt(KEY, '', { wakeReason: 'observation' });
-    const content = h.calls.prompts.at(-1).content;
-    assert.equal(content.filter(part => part.type === 'image').length, 5);
+    let content = h.calls.prompts.at(-1).content;
     assert.ok(content.some(part => part.type === 'image' && part.data === png));
+    assert.ok(content.filter(part => part.type === 'image').length <= 5);
+    // Slow decoders can finish after the initial observation budget. A media
+    // follow-up then carries the first tile batch independently of the normal image.
+    if (!content.some(part => part.type === 'text' && part.text.includes('【图片分片'))) {
+      await Promise.all([...h.observationJobs.values()].map(job => job.promise));
+      await h.deliverPrompt(KEY, '', { wakeReason: 'mediaReady' });
+      content = h.calls.prompts.at(-1).content;
+    }
+    const firstCount = content.filter(part => part.type === 'image' && part.data !== png).length;
+    assert.ok(firstCount === 4 || firstCount === 5);
     assert.ok(content.some(part => part.type === 'text' && part.text.includes('x=0 y=1888')));
     const record = h.workingMemory.get(KEY).media.find(item => item.tiles);
     const sourceId = record.sourceId;
@@ -187,11 +196,11 @@ test('oversize screenshot is cropped at original coordinates and continues witho
       media: [{ sourceId, tiles: indices.map(index => ({ index, summary: '验证分片 ' + index })), ...(summary ? { summary } : {}) }],
     });
     await assert.rejects(save([7]), /实际展示|本会话已展示/);
-    await save([1, 2, 3, 4]);
+    await save([1, 2, 3, 4, 5].slice(0, firstCount));
     const { mediaEvidence } = await client.workingContext({ tileSourceId: sourceId });
-    assert.equal(mediaEvidence.filter(part => part.type === 'image').length, 2);
+    assert.equal(mediaEvidence.filter(part => part.type === 'image').length, 6 - firstCount);
     assert.ok(mediaEvidence.some(part => part.type === 'text' && part.text.includes('裁切失败分片：6')));
-    await save([5, 7], '仅合并实际取得的分片');
+    await save(firstCount === 4 ? [5, 7] : [7], '仅合并实际取得的分片');
     assert.equal(h.workingMemory.get(KEY).media.find(item => item.sourceId === sourceId).status, 'partial');
     fail = false;
     const retry = await client.workingContext({ tileSourceId: sourceId, retryTiles: true });
@@ -203,6 +212,16 @@ test('oversize screenshot is cropped at original coordinates and continues witho
     assert.equal(complete.status, 'understood');
     assert.equal(complete.tiles[0].summary, '验证分片 1');
     assert.equal(complete.summary, '完整合并七个分片');
+    await receiveImage(82, 'tall.png');
+    const manual = await fetch(baseUrl + '/api/images/message?key=group:456&messageId=82', {
+      headers: { 'x-console-token': 'fixture-console-token', 'x-agent-token': st.agentToken },
+    }).then(response => response.json());
+    assert.equal(manual.ok, true);
+    assert.ok(!manual.images[0].data);
+    const requested = h.workingMemory.get(KEY).media.find(item => item.tilingRequested);
+    assert.match(manual.images[0].text, new RegExp(requested.sourceId));
+    const next = await client.workingContext({ tileSourceId: requested.sourceId });
+    assert.equal(next.mediaEvidence.filter(part => part.type === 'image').length, 5);
   }, {}, {
     safeFetchBuffer: async url => ({ buffer: String(url).includes('tall.png') ? buffer : Buffer.from(png, 'base64') }),
     cropImageTiles: async (bytes, tiles, options) => {
