@@ -38,18 +38,16 @@ test('snapshots are optional, partial snapshots require reading, and watermarks 
   assert.match(prefix, /可能附带【本次消息快照】/);
   assert.match(prefix, /partial=true[^。]*继续读取/);
   assert.match(prefix, /readThroughSeq 是桥接本地的 seq，不是 QQ messageId/);
-  assert.match(prefix, /没有水位[^。]*省略 throughSeq/);
+  assert.match(prefix, /缺少安全水位时保留未读/);
   assert.match(prefix, /首次进入会话、角色变化[^。]*qq_get_prompt/);
 });
 
-test('one closing action can acknowledge the read watermark after the full observation', () => {
+test('Bridge schedules the next wake without a mandatory closing tool call', () => {
   assert.match(prefix, /qq_mark_read\(throughSeq=/);
-  assert.match(prefix, /qq_set_wake_config\(config=[^)]*throughSeq=/);
-  assert.match(prefix, /不需先 mark_read/);
-  assert.match(prefix, /qq_wait_for_messages\(timeoutMs=300000\)/);
-  assert.match(prefix, /短等待不能代替/);
-  assert.match(prefix, /preSleepWaitRemainingMs[^。]*继续等待/);
-  assert.match(prefix, /若你参与回复[^。]*重新观察/);
+  assert.match(prefix, /回合结束后，桥接继续管理唤醒/);
+  assert.match(prefix, /普通观察或回复后可以直接结束/);
+  assert.match(prefix, /确实需要变更下一次唤醒条件时，才用 qq_set_wake_config/);
+  assert.doesNotMatch(prefix, /每轮结束必须确认下一次状态/);
 });
 
 test('pre-reply quiet checks, waiting for replies and pre-sleep observation have distinct instructions', () => {
@@ -62,7 +60,7 @@ test('pre-reply quiet checks, waiting for replies and pre-sleep observation have
   assert.match(prefix, /【回复后】[^\n]*qq_wait_for_messages\(purpose="messages"\)/);
   assert.match(prefix, /短静默不算沉睡前观察/);
   assert.match(prefix, /5 分钟观察不是回复的前置条件/);
-  assert.match(prefix, /只有准备收尾时[^。]*preSleepWaitRemainingMs/);
+  assert.match(prefix, /只有你确实要调整唤醒配置时[^。]*preSleepWaitRemainingMs/);
 });
 
 test('social autonomy and visual, forwarding, sticker and web capabilities remain described', () => {

@@ -46,7 +46,7 @@ import { ManagedDebateWorkers } from '../src/framework/debate-workers.mjs';
 import { projectDebateContext } from '../src/framework/debate-context.mjs';
 import { DshDebateAnalyzer } from '../src/framework/debate-analyzer.mjs';
 import { UsageQuotas, normalizeQuotaConfig, QUOTA_RESOURCES } from '../src/core/usage-quotas.mjs';
-import { unwrap, createTurnCollector } from '../src/dsh-client.js';
+import { DshSessionRuntime, unwrap, createTurnCollector } from '../src/dsh-client.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 export async function bridgeHarness({ config = {}, savedState, files = {}, globals = {}, gatewayMessages = {} } = {}) {
@@ -151,16 +151,16 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     sendToQQ, sendStickerV2, handleIncoming, startConsoleServer, cfg, state, api, promptQueues,
     getSocialV2State, appendSocialV2Message, recordSentMessagesV2,
     buildWakePromptV2, buildWakeSnapshotV2, sendWakePromptV2, socialV2,
-    DshDebateAnalyzer, refreshMode, modeAllowed, modeFor, ownerAgentToken, ownerAgentTokens, sessionPolicy, reconcileSessionPolicies, trackTurnEvent, replayPendingWakeReasonsV2,
-    collectors, setupSleepTimerV2, pumpMux,
+    DshDebateAnalyzer, refreshMode, modeAllowed, modeFor, ownerAgentToken, ownerAgentTokens, sessionPolicy, reconcileSessionPolicies, replayPendingWakeReasonsV2,
+    dshSessions, setupSleepTimerV2, pumpMux,
     workingMemory, taskMemory, memoryConsolidation, workingEnabled, prepareObservationV2, observationJobs, scheduleWakeV2, usageQuotas,
     contentSources, contentServices, frameworkMedia, frameworkScope, extensionPermissions, memoryProviders, debateTasks, debateRequests, debateWorkers,
     getInitialPrompt, setInitialPrompt, loadInitialPrompts, formatInitialPromptV2,
     initialPrompts, initialPromptMaxChars,
     extractMediaFromSegments, segmentsToText, fetchOneBotImage, fetchMediaData, resolveMediaList,
     emojiCdnCandidates, getImageDimensions, acceptImageBuffer, MAX_MEDIA_BYTES, bot,
-    isConversationBusyV2, v2TurnStartAt, turnLeaseNoted, TURN_BUSY_LEASE_MS,
-    settingFromDshNamespace, selfIdentityTextV2, buildWakeReminderPromptV2,
+    isConversationBusyV2, TURN_BUSY_LEASE_MS,
+    settingFromDshNamespace, selfIdentityTextV2,
     getMode() { return currentMode; },
     setSelfIdentity(display, id) {
       selfDisplayName = String(display ?? '');
@@ -193,7 +193,7 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     clearTimeout, setInterval: () => ({ unref() {} }), clearInterval: () => {},
     NodeApiClient: class { constructor() { return api; } },
     SnowLumaWebSocketClient: FakeBot, text: (s) => s,
-    discoverDshLaunchToken: () => '', unwrap, createTurnCollector,
+    discoverDshLaunchToken: () => '', DshSessionRuntime, unwrap, createTurnCollector,
     ...markdown, ...sensitive, ...wait, ...safeFetch, ...forward, ...slang, ...sticker,
     ...modelPrices, ...tokenLedger, ...voiceLib, ...stateAcl, ...presetPrompt, ...roleCard, ...dualMode, ...contextQuery, selectRelevantSlang, SlangReferenceStore, ...participation, ...publicApi, WorkingMemory, ObservationQueue, observationServices, IMAGE_SIDE_LIMIT, imageTiles, cropImageTiles,
     ...frameworkContent, FrameworkMediaStore, ContentServiceRuntime, ...extensionPermissionsModule, MemoryProviderRuntime, TaskMemory, MemoryConsolidation, TemporalRecall, normalizeMessageFreshness, MESSAGE_FRESHNESS_GUIDANCE, ...memoryCompat, DebateTasks, handleDebateApi, projectDebateContext,

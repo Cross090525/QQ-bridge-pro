@@ -12,6 +12,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import YAML from 'js-yaml';
 import { AbstractApiClient } from '@deepseek-ai/dsh-host-apiproxy/client';
 
@@ -967,6 +968,125 @@ export function createTurnCollector() {
       return turns.size;
     }
   };
+}
+
+/** DSH session operations and the portion of a turn visible to its caller. */
+export class DshSessionRuntime {
+  #turns = new Map();
+  #finished = new Map();
+
+  constructor(api, { now = Date.now, wait = delay } = {}) {
+    this.api = api;
+    this.now = now;
+    this.wait = wait;
+  }
+
+  async create({ cwd, preset, title }) {
+    const { created, workspace } = unwrap(await this.api.workspace.create({ path: cwd }), 'workspace.create');
+    if (created && title) await this.api.workspace.rename({ workspaceId: workspace.workspaceId, title });
+    const params = { workspaceId: workspace.workspaceId, ...(preset ? { agentPreset: preset } : {}) };
+    const { sessionId } = unwrap(await this.api.sessions.create(params), 'session.create');
+    if (!sessionId) throw new Error('DSH 未返回会话 ID');
+    return sessionId;
+  }
+
+  async submit(sessionId, content) {
+    const { result } = await this.api.sessions.prompt({ sessionId, mode: 'queue', content });
+    if (!result.ok) return { accepted: false, code: result.error.code, message: result.error.message };
+    return { accepted: true, commandText: result.value?.command?.text };
+  }
+
+  follow(sessionId) { this.api.events.follow(sessionId); }
+
+  forget(sessionId) {
+    this.#turns.delete(sessionId);
+    this.#finished.delete(sessionId);
+    this.api.events.forget?.(sessionId);
+  }
+
+  activeTurn(sessionId) {
+    const active = this.#turns.get(sessionId);
+    return active ? { turn: active.turn, startedAt: active.startedAt } : null;
+  }
+
+  acceptEvent(sessionId, event) {
+    const turn = event?.data?.turn;
+    if (!Number.isSafeInteger(turn)) return {};
+    const active = this.#turns.get(sessionId);
+    if (event.type === 'turn/start') {
+      if (turn <= (this.#finished.get(sessionId) ?? -1) || active && turn <= active.turn) return {};
+      if (active) this.#finished.set(sessionId, active.turn);
+      const collector = createTurnCollector();
+      collector.push(event);
+      const startedAt = this.now();
+      this.#turns.set(sessionId, { turn, startedAt, collector });
+      return { started: { turn, startedAt } };
+    }
+    if (event.type === 'turn/end') {
+      this.#finished.set(sessionId, Math.max(turn, this.#finished.get(sessionId) ?? -1));
+      if (active?.turn !== turn) return {};
+      this.#turns.delete(sessionId);
+      return { ended: { ...active.collector.push(event), startedAt: active.startedAt } };
+    }
+    if (active?.turn === turn) active.collector.push(event);
+    return {};
+  }
+
+  /** Snapshots can recover an open turn. Historical completions never become live results. */
+  restore(sessionId, records) {
+    const existing = this.#turns.get(sessionId);
+    if (!Array.isArray(records)) return { active: this.activeTurn(sessionId) };
+    const events = records.map(entry => entry?.type === 'event' ? entry.event : entry);
+    let finishedThrough = this.#finished.get(sessionId) ?? -1;
+    let start;
+    for (const event of events) {
+      const turn = event?.data?.turn;
+      if (!Number.isSafeInteger(turn)) continue;
+      if (event.type === 'turn/end') finishedThrough = Math.max(finishedThrough, turn);
+      if (event.type === 'turn/start' && (!start || turn > start.data.turn)) start = event;
+    }
+    const turn = start?.data.turn;
+    if (turn !== undefined && turn > finishedThrough && (!existing || turn >= existing.turn)) {
+      finishedThrough = Math.max(finishedThrough, turn - 1);
+    }
+    if (finishedThrough >= 0) this.#finished.set(sessionId, finishedThrough);
+    if (existing && existing.turn <= finishedThrough) this.#turns.delete(sessionId);
+    if (turn === undefined || turn <= finishedThrough || existing && turn < existing.turn) {
+      return { active: this.activeTurn(sessionId), finishedThrough };
+    }
+    const collector = createTurnCollector();
+    collector.push(start);
+    const turnEvents = events.filter(event => event?.data?.turn === turn && event !== start);
+    for (const event of turnEvents) if (event.type === 'assistant/message') collector.push(event);
+    const startedAt = existing?.turn === turn ? existing.startedAt : this.now();
+    this.#turns.set(sessionId, { turn, startedAt, collector });
+    return { active: { turn, startedAt }, finishedThrough, turnEvents };
+  }
+
+  async *watch(signal, onDisconnect = () => {}) {
+    let retryMs = 3000, failureStreak = 0;
+    while (!signal?.aborted) {
+      let frames = 0, error;
+      const api = this.api;
+      async function* readConnection() {
+        try {
+          for await (const envelope of api.events.mux({}, signal)) {
+            frames++;
+            yield envelope;
+          }
+        } catch (failure) {
+          error = failure;
+        }
+      }
+      yield readConnection();
+      if (signal?.aborted) return;
+      failureStreak = frames ? 0 : failureStreak + 1;
+      retryMs = frames ? 3000 : Math.min(30000, retryMs * 2);
+      onDisconnect({ frames, error, failureStreak });
+      try { await this.wait(retryMs, undefined, { signal, ref: false }); }
+      catch (failure) { if (!signal?.aborted) throw failure; }
+    }
+  }
 }
 
 /** 从 assistant 消息的 ContentBlock[] 中提取纯文本。 */

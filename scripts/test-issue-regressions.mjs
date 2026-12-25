@@ -67,30 +67,23 @@ await test('#22 refreshMode 采纳控制台刚写入的 user 层（否则 5 秒�
   } finally { await h.close(); }
 });
 
-await test('#11/#19 回合判忙：无起始时间的残留 collector 不再永久 busy', async () => {
+await test('#11/#19 回合判忙保留有界租约，迟到的回合结果仍可收集', async () => {
   const h = await bridgeHarness();
   try {
     h.state.sessions[KEY] = SID;
     const st = h.getSocialV2State(KEY);
-    const collector = { push() { return true; }, size() { return 1; } };
-
     assert.equal(h.isConversationBusyV2(KEY, st), false, '空状态不忙');
-
-    h.collectors.set(SID, collector);
-    assert.equal(h.isConversationBusyV2(KEY, st), false, '只有 collector、没有起始时间 → 不判忙（旧版这里永久忙）');
-
-    h.v2TurnStartAt.set(SID, Date.now());
+    h.dshSessions.acceptEvent(SID, { type: 'assistant/message', data: { turn: 1 } });
+    assert.equal(h.isConversationBusyV2(KEY, st), false, '孤立消息不建立回合');
+    h.dshSessions.acceptEvent(SID, { type: 'turn/start', data: { turn: 1 } });
     assert.equal(h.isConversationBusyV2(KEY, st), true, '回合刚开始必须判忙');
 
-    h.v2TurnStartAt.set(SID, Date.now() - (h.TURN_BUSY_LEASE_MS + 60_000));
+    h.dshSessions.forget(SID);
+    h.dshSessions.now = () => Date.now() - h.TURN_BUSY_LEASE_MS - 60_000;
+    h.dshSessions.acceptEvent(SID, { type: 'turn/start', data: { turn: 2 } });
     assert.equal(h.isConversationBusyV2(KEY, st), false, '超过租约必须解除忙碌');
-    assert.equal(h.collectors.has(SID), true, '租约过期不能丢掉 collector（迟到回复仍要 flush）');
-
-    h.v2TurnStartAt.delete(SID);
-    h.collectors.delete(SID);
-    h.v2TurnStartAt.set(SID, Date.now());
-    assert.equal(h.isConversationBusyV2(KEY, st), true, '只有起始时间（collector 还没建）也算回合在进行');
-
+    const terminal = h.dshSessions.acceptEvent(SID, { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } });
+    assert.equal(terminal.ended.turn, 2, '租约过期后仍可处理迟到结果');
     h.promptQueues.set(KEY, { running: true, queue: [] });
     assert.equal(h.isConversationBusyV2(KEY, st), true, 'prompt 在途仍算忙');
   } finally { await h.close(); }
@@ -110,9 +103,6 @@ await test('#29 唤醒 prompt 必须写明机器人自己的昵称与 QQ 号', a
     assert.match(prompt, /【你的身份】/, '每次唤醒都要带身份（它是 agent 唯一能对上号的地方）');
     assert.match(prompt, /@樰/);
     assert.match(prompt, /10001/);
-
-    const reminder = h.buildWakeReminderPromptV2(KEY);
-    assert.match(reminder, /【你的身份】/, '收尾提醒也要带身份');
 
     h.setSelfIdentity('', '');
     assert.equal(h.selfIdentityTextV2(), '', '身份未知时不注入空行（不能写「你的昵称是（）」）');

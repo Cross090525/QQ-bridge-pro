@@ -2122,8 +2122,6 @@ button:active:not(:disabled) {
       </div>
       <div class="row">
         <label style="flex:1">合并窗口（毫秒）</label><input type="number" id="v2BatchWindowMs" min="1000" step="500" style="width:100px">
-        <label style="flex:1">无行动兜底次数</label><input type="number" id="v2NoActionLimit" min="1" style="width:80px">
-        <label style="flex:1">唤醒收尾提醒次数</label><input type="number" id="v2MaxWakeConfigReminders" min="1" style="width:80px">
       </div>
       <div class="row">
         <label style="flex:1">启用沉睡前强制等待</label><input type="checkbox" id="v2PreSleepWaitEnabled" style="width:auto">
@@ -3409,8 +3407,6 @@ async function loadV2Config() {
     document.getElementById('v2MaxWakeMin').value = w.maxWakePerMinute ?? 1;
     document.getElementById('v2MaxWakeHour').value = w.maxWakePerHour ?? 12;
     document.getElementById('v2BatchWindowMs').value = w.batchWindowMs ?? 8000;
-    document.getElementById('v2NoActionLimit').value = w.noActionLimit ?? 3;
-    document.getElementById('v2MaxWakeConfigReminders').value = w.maxWakeConfigReminders ?? 2;
     document.getElementById('v2PreSleepWaitEnabled').checked = w.preSleepWaitEnabled !== false;
     document.getElementById('v2PreSleepWaitMin').value = Number.isFinite(Number(w.preSleepWaitMs)) ? Math.round(Number(w.preSleepWaitMs) / 60000) : 5;
     const s = c.send || {};
@@ -3489,9 +3485,7 @@ async function saveV2Config() {
       sleepMaxMs: (Math.round(Number(document.getElementById('v2SleepMaxMs').value) || 0)) * 1000,
       maxWakePerMinute: Math.round(Number(document.getElementById('v2MaxWakeMin').value) || 0),
       maxWakePerHour: Math.round(Number(document.getElementById('v2MaxWakeHour').value) || 0),
-      batchWindowMs: Math.round(Number(document.getElementById('v2BatchWindowMs').value) || 8000),
-      noActionLimit: Math.round(Number(document.getElementById('v2NoActionLimit').value) || 3),
-      maxWakeConfigReminders: Math.round(Number(document.getElementById('v2MaxWakeConfigReminders').value) || 2)
+      batchWindowMs: Math.round(Number(document.getElementById('v2BatchWindowMs').value) || 8000)
     },
     send: {
       burstEnabled: document.getElementById('v2BurstEnabled').checked,

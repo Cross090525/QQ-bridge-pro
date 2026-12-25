@@ -42,7 +42,7 @@ import { extractPresetPrefix, presetPromptBlockers, presetPromptWarnings, render
 import { GEN1_ROLE_LINE_RE, parseRoleSections, roleCharStats, roleSectionReport, selectRoleText } from './role-card.js';
 import { fileURLToPath } from 'node:url';
 import { SnowLumaWebSocketClient, text } from '@snowluma/sdk';
-import { NodeApiClient, unwrap, createTurnCollector, discoverDshLaunchToken } from './dsh-client.js';
+import { DshSessionRuntime, NodeApiClient, unwrap, createTurnCollector, discoverDshLaunchToken } from './dsh-client.js';
 import { mdToPlain, splitForQQ, truncateText, truncateTextTail } from './md-to-plain.js';
 import { SENSITIVE_RE } from './sensitive.js';
 import { looksLikeUnfinished } from './v2-wait.js';
@@ -826,12 +826,10 @@ function loadConfig() {
         recommendedNameMention: true,
         recommendedQuestion: true,
         recommendedPoke: true,
-        recommendedHint: '如果你要潜水，推荐先调用 qq_wait_for_messages(timeoutMs=300000) 完成一次沉睡前观察：5 分钟内没人说话就可以设置下一次唤醒并沉睡；若期间有人发新消息，先查看 newMessages，判断不需要你参与可直接沉睡，若参与了则下次想睡需再等观察窗口。潜水时长推荐 5~120 分钟，普通消息概率 0.05；@/名字/关键词/提问唤醒建议保持开启。需要等特定某人/某几人时，可额外设置 triggers.speakerIds。',
+        recommendedHint: '普通回合结束后，桥接按现有配置继续调度。确实要调整潜水配置时，若工具返回 preSleepWaitRemainingMs，可按剩余时间观察或保留原配置；需要等特定成员时可设置 triggers.speakerIds。',
         batchWindowMs: 8000,
         maxWakePerMinute: 1,
         maxWakePerHour: 12,
-        noActionLimit: 3,
-        maxWakeConfigReminders: 2
       },
       send: {
         burstEnabled: true,
@@ -2938,13 +2936,11 @@ async function main() {
       return api.callUnary('session.models', {});
     }
   }
-  const collectors = new Map(); // sessionId -> turn collector
+  const dshSessions = new DshSessionRuntime(api);
   const sendToolSucceededSessions = new Set(); // sessionId：当前 turn 内 MCP 发送类工具至少成功一次
-  const v2TurnStartAt = new Map(); // sessionId -> timestamp：reserved2 turn 开始时间，用于判断是否“无行动”
   const toolCallNames = new Map(); // sessionId -> Map<callId, toolName>：用于结果日志关联工具名
   const pendingSendToolCalls = new Map(); // sessionId -> Set<callId>：等待 tool/result 的发送类调用
-  // reserved2 防“忘记设置唤醒条件”：key -> 当前是否等待 AI 处理唤醒回合 / 本回合已更新唤醒配置 / 连续未设置次数
-  const pendingWakeKeys = new Set();
+  const wakeDeliveries = new Map(); // 会话 -> 尚在等待 DSH 启动或结束的本次投递
   // key -> 开始等待的时间戳（带租约）：正在执行 qq_wait_for_messages 长轮询的会话，防止同一会话并发挂起。
   // 存时间戳而不是单纯放进 Set，是因为 handler 中间任何异常都会跳过 finishWait ——
   // 那样这个 key 会被永远 429 掉（DSH 的 fetch 不会主动断开连接，req 'close' 也不会触发）。
@@ -2961,15 +2957,10 @@ async function main() {
    * **还活着**的回合。过期只是不再判忙：collector 本身保留，真回复照常 flush，只是允许新唤醒排队。
    */
   const TURN_BUSY_LEASE_MS = 15 * 60 * 1000;
-  const turnLeaseNoted = new Set(); // 租约过期的日志去重（每个 session 只记一次）
-  const pendingWakeLeaseTimers = new Map(); // key -> timeout：防止 accepted 但无 turn/end 的唤醒把 key 永久标记为 busy
-  const wakeConfigUpdatedKeys = new Set();
-  const markReadCalledKeys = new Set();
-  const wakeConfigMissCount = new Map();
   const reverse = new Map(); // sessionId -> conv key
   for (const [key, sessionId] of Object.entries(state.sessions)) reverse.set(sessionId, key);
   // 新版 DSH 事件流需要显式 follow；启动时为已持久化的 QQ 会话补上。
-  for (const sessionId of Object.values(state.sessions)) api.events.follow(sessionId);
+  for (const sessionId of Object.values(state.sessions)) dshSessions.follow(sessionId);
   const sessionPromises = new Map(); // key -> create promise（防并发重复创建）
   const promptQueues = new Map(); // key -> { queue: [], running: false }：每个 QQ 会话串行投递 DSH prompt，保证 turn 顺序
 
@@ -3035,74 +3026,39 @@ async function main() {
         provider: known?.provider ?? cfg.dsh?.provider
       });
       tokenLedger.ingestSnapshotRecords({ sessionId, records: snapshot.records });
-      rebuildInFlightCollector(sessionId, snapshot.records);
     } catch (error) {
       log('token 账本：处理会话快照失败', error?.message ?? error);
     }
   }
 
-  /**
-   * 重连后重建「断线时正在跑的那个回合」的 collector。
-   *
-   * 为什么必须有这一步：`pumpMux` 的 finally 会在断线时清空 `collectors`（否则重连后
-   * 旧状态会让回复重复累加）。而重连时 DSH **只**通过开场快照重放历史 —— 快照被刻意
-   * 排除在事件通道之外（否则历史回合会被当成新回合重复发送）。于是断线前发出的
-   * `turn/start` 再也补不回来：重连后到达的 live `turn/end` 找不到对应回合，
-   * `createTurnCollector.push()` 返回 null ⇒ **这一轮的回复被静默丢弃**（QQ 上没消息、
-   * 日志里没记录、token 却照付）。
-   *
-   * 修法：只把「有 turn/start 但没有 turn/end」的回合重放进 collector ——
-   * 这些正是断线那一刻仍在进行的回合。已结束的回合一律不喂，所以不会重复回复。
-   */
-  function rebuildInFlightCollector(sessionId, records) {
-    if (!Array.isArray(records) || !records.length) return;
-    const eventOf = (entry) => (entry?.type === 'event' ? entry.event : entry);
-    const open = new Set();
-    for (const entry of records) {
-      const event = eventOf(entry);
-      if (event?.type === 'turn/start') open.add(event.data?.turn);
-      else if (event?.type === 'turn/end') open.delete(event.data?.turn);
-    }
-    if (!open.size) return;
-    const collector = createTurnCollector();
-    let restored = 0;
-    for (const entry of records) {
-      const event = eventOf(entry);
-      // 只回放未结束回合的文本来源：turn/start 建立回合，assistant/message 累积文本。
-      if (event?.type !== 'turn/start' && event?.type !== 'assistant/message') continue;
-      if (!open.has(event.data?.turn)) continue;
-      collector.push(event);
-      restored += 1;
-    }
-    if (!restored) return;
-    collectors.set(sessionId, collector);
-    // 恢复出来的回合也必须带起始时间，否则租约对它无从生效 —— 这正是
-    // 「DSH 重启后忙标记永不复位」的那条路径（issue #19）。不知道真实起点时按现在算：
-    // 活着的回合会在 turn/end 清掉；真丢了的回合最多再忙一个租约期就自动解除。
-    if (!v2TurnStartAt.has(sessionId)) v2TurnStartAt.set(sessionId, Date.now());
-    log(`重连后恢复了进行中的回合（${sessionId}，turn ${[...open].join(',')}）`);
+  function armWakeDeliveryV2(key, delivery) {
+    clearTimeout(delivery.timer);
+    delivery.timer = setTimeout(() => {
+      if (!releaseWakeDeliveryV2(key, delivery)) return;
+      log(`[reserved2] ${key} 唤醒投递等待到期，释放会话`);
+      if (!delivery.accepted) delivery.restoreReminder();
+      const st = socialV2.conversations.get(key);
+      if (st && modeFor(key) === 'reserved2') ensureWakeableV2(st, { key });
+      replayPendingWakeReasonsV2(key);
+    }, TURN_BUSY_LEASE_MS);
+    delivery.timer.unref?.();
+  }
+  function releaseWakeDeliveryV2(key, delivery = wakeDeliveries.get(key)) {
+    if (!delivery || wakeDeliveries.get(key) !== delivery) return false;
+    clearTimeout(delivery.timer);
+    wakeDeliveries.delete(key);
+    return true;
   }
 
-  // 唤醒“防卡死”租约：正常应在 turn/end 时删除 pendingWakeKeys；若 DSH 接受了但一直没回合结束，
-  // 30 分钟后强制解除 busy 标记，避免该会话永久无法被唤醒。
-  function armPendingWakeLease(key) {
-    const old = pendingWakeLeaseTimers.get(key);
-    if (old) clearTimeout(old);
-    const timer = setTimeout(() => {
-      pendingWakeKeys.delete(key);
-      pendingWakeLeaseTimers.delete(key);
-    }, 30 * 60 * 1000);
-    timer.unref?.();
-    pendingWakeLeaseTimers.set(key, timer);
+  function clearWakeDeliveriesV2() {
+    for (const key of wakeDeliveries.keys()) releaseWakeDeliveryV2(key);
   }
-  function disarmPendingWakeLease(key) {
-    const old = pendingWakeLeaseTimers.get(key);
-    if (old) clearTimeout(old);
-    pendingWakeLeaseTimers.delete(key);
-  }
-  function clearAllPendingWakeLeases() {
-    for (const t of pendingWakeLeaseTimers.values()) clearTimeout(t);
-    pendingWakeLeaseTimers.clear();
+
+  function failWakeDeliveryV2(key, delivery) {
+    if (!delivery || !releaseWakeDeliveryV2(key, delivery)) return;
+    delivery.rollbackWakeTime();
+    delivery.restoreReminder();
+    replayPendingWakeReasonsV2(key);
   }
 
   // DSH 可用性探活 + 重启容错队列：
@@ -3165,10 +3121,11 @@ async function main() {
     const items = queued.get(key) ?? [];
     if (!items.some((it) => it.promptText === promptText)) {
       if (items.length >= QUEUE_MAX) {
-        items.shift();
+        const dropped = items.shift();
+        failWakeDeliveryV2(key, dropped?.wakeDelivery);
         log(`队列满（${QUEUE_MAX}），丢弃最旧消息 (${key})`);
       }
-      items.push({ promptText, farewell: !!opts.farewell, silent: !!opts.silent, media: opts.media ?? [], wakeReason: opts.wakeReason, policy: opts.policy ?? (routing() ? sessionPolicy(key) : undefined) });
+      items.push({ promptText, farewell: !!opts.farewell, silent: !!opts.silent, media: opts.media ?? [], wakeReason: opts.wakeReason, wakeDelivery: opts.wakeDelivery, policy: opts.policy ?? (routing() ? sessionPolicy(key) : undefined) });
       queued.set(key, items);
     }
     queueRetries.delete(key); // 新消息入队视为新的机会，重置退避计数
@@ -3359,12 +3316,9 @@ async function main() {
     queuedHintAt.delete(key);
     slangSubmitTimes.delete(key);
     feedbackTimes.delete(key);
-    wakeConfigMissCount.delete(key);
-    wakeConfigUpdatedKeys.delete(key);
-    markReadCalledKeys.delete(key);
   }
 
-  function retireSession(key) {
+  function retireSession(key, { retryUnsubmittedWake } = {}) {
     ownerAgentTokens.delete(key);
     if (routing()) {
       queued.delete(key);
@@ -3377,28 +3331,27 @@ async function main() {
     // 按 key 记账的内存态在**有映射和无映射时都要清**：一条被移出白名单、
     // 但从未成功建过会话的 key 同样会留下限流时间戳与失败标记。
     forgetConversationCaches(key);
+    const delivery = wakeDeliveries.get(key);
+    const canRebind = delivery && !delivery.sessionId && modeFor(key) === 'reserved2' && isSessionAllowedInCurrentMode(key)
+      && (delivery === retryUnsubmittedWake || queued.get(key)?.some(item => item.wakeDelivery === delivery));
+    if (!canRebind) releaseWakeDeliveryV2(key);
     if (!sessionId) return;
     reverse.delete(sessionId);
-    collectors.delete(sessionId);
     sessionModels.delete(sessionId);
     modelAppliedSessions.delete(sessionId);
     sendToolSucceededSessions.delete(sessionId);
     pendingSendToolCalls.delete(sessionId);
-    v2TurnStartAt.delete(sessionId);
-    turnLeaseNoted.delete(sessionId);
     toolCallNames.delete(sessionId);
     social.silentTurns.delete(sessionId);
     social.exitingSessions.delete(sessionId);
     // 退役的会话要退订：否则 _desiredFollows 只增不减，每次重连都会为它重开一条
     // follow 流并重发一整份历史快照（内存与重连延迟都随会话数线性增长）。
-    api.events.forget?.(sessionId);
+    dshSessions.forget(sessionId);
     const entry = pending.get(key);
     if (entry) { clearTimeout(entry.timer); void cancelPendingEntry(entry).catch(() => {}); }
     pending.delete(key);
     clearSocialV2Timers(key);
     cancelSocialTimers(key);
-    disarmPendingWakeLease(key);
-    pendingWakeKeys.delete(key);
     const st = socialV2.conversations.get(key);
     if (st) {
       // 保留旧 token 在脱敏集合中，但撤销它的调用权限。
@@ -3456,12 +3409,21 @@ async function main() {
             const id = Number(idStr);
             if (!modeAllowed(key, kind, id, cfg, currentMode)) {
               log(`补投跳过未授权会话 ${key}（当前模式 ${currentMode}）`);
+              if (item.wakeDelivery) releaseWakeDeliveryV2(key, item.wakeDelivery);
               continue;
             }
-            if (item.policy && item.policy !== sessionPolicy(key)) continue;
-            const result = await deliverPrompt(key, item.promptText, { farewell: item.farewell, silent: item.silent, media: item.media ?? [], wakeReason: item.wakeReason, policy: item.policy });
+            if (item.policy && item.policy !== sessionPolicy(key)) {
+              if (item.wakeDelivery) releaseWakeDeliveryV2(key, item.wakeDelivery);
+              continue;
+            }
+            const { promptText, ...deliveryOptions } = item;
+            const result = await deliverPrompt(key, promptText, deliveryOptions);
             if (!result.ok) {
               log(`补投失败 ${key}: ${result.error || '未知错误'}`);
+              if (item.wakeDelivery) {
+                failWakeDeliveryV2(key, item.wakeDelivery);
+                continue;
+              }
               failed += 1;
               const rest = items.slice(i);
               const existing = queued.get(key) ?? [];
@@ -3469,9 +3431,13 @@ async function main() {
               break;
             }
             queueRetries.delete(key);
-            sent += 1;
+            if (!result.uncertain) sent += 1;
           } catch (error) {
             log(`补投异常 ${key}: ${error?.message ?? error}`);
+            if (item.wakeDelivery) {
+              failWakeDeliveryV2(key, item.wakeDelivery);
+              continue;
+            }
             failed += 1;
             // 当前项 + 剩余项整体放回，避免丢失；旧消息优先
             const rest = items.slice(i);
@@ -5391,7 +5357,7 @@ async function main() {
           // wake：数值与字符串数组归一化
           if (body.wake && typeof body.wake === 'object') {
             merged.wake = { ...(current.wake ?? {}), ...body.wake };
-            for (const k of ['sleepMinMs', 'sleepMaxMs', 'recommendedSleepMinMs', 'recommendedSleepMaxMs', 'recommendedProbability', 'batchWindowMs', 'maxWakePerMinute', 'maxWakePerHour', 'noActionLimit', 'maxWakeConfigReminders', 'preSleepWaitMs']) {
+            for (const k of ['sleepMinMs', 'sleepMaxMs', 'recommendedSleepMinMs', 'recommendedSleepMaxMs', 'recommendedProbability', 'batchWindowMs', 'maxWakePerMinute', 'maxWakePerHour', 'preSleepWaitMs']) {
               if (merged.wake[k] !== undefined) {
                 const n = Number(merged.wake[k]);
                 merged.wake[k] = Number.isFinite(n) ? n : current.wake?.[k] ?? 0;
@@ -5559,14 +5525,11 @@ async function main() {
               sessionModels.delete(sid);
               modelAppliedSessions.delete(sid);
               reverse.delete(sid);
-              collectors.delete(sid);
-              v2TurnStartAt.delete(sid);
-              turnLeaseNoted.delete(sid);
               toolCallNames.delete(sid);
               pendingSendToolCalls.delete(sid);
               sendToolSucceededSessions.delete(sid);
               // 订阅也要退掉，否则它会在每次重连时被重新 follow 并重发整份快照。
-              api.events.forget?.(sid);
+              dshSessions.forget(sid);
             }
             delete state.sessionPolicies[key];
             forgetAgentToken(key);
@@ -5574,11 +5537,7 @@ async function main() {
             seenForwardIds.delete(key);
           }
           saveState();
-          pendingWakeKeys.clear();
-          clearAllPendingWakeLeases();
-          wakeConfigUpdatedKeys.clear();
-          markReadCalledKeys.clear();
-          wakeConfigMissCount.clear();
+          clearWakeDeliveriesV2();
           socialV2.paused = false;
           try { atomicWriteJson(SOCIAL_V2_FILE, { conversations: {} }); } catch (error) { log('重置二代状态：写空状态文件失败:', error?.message ?? error); }
           log('控制台：二代 AI 状态已重置（会话、定时器、唤醒配置已清空，工具日志保留）');
@@ -5972,7 +5931,6 @@ async function main() {
           ensureWakeableV2(st, { key });
           st.wakeConfig.confirmedAt = Date.now();
           st.wakeConfig.confirmedBy = 'mark_read';
-          markReadCalledKeys.add(key);
           saveSocialV2State();
           log(`[reserved2] 控制台/工具标记 ${key} 未读已读：${markedCount} 条，已确认下一次唤醒配置`);
           sendJson({ ok: true, key, markedCount, unreadCount: st.unread.length, readThroughSeq: readThroughSeqV2(st), wakeGuaranteed: computeWakeSafetyV2(st.wakeConfig).guaranteed, wakeSafety: computeWakeSafetyV2(st.wakeConfig), wakeConfig: st.wakeConfig });
@@ -6111,12 +6069,6 @@ async function main() {
           st.preSleepWaitObservedAt = 0;
           st.preSleepWaitAccumMs = 0;
           saveSocialV2State();
-          wakeConfigUpdatedKeys.add(key);
-          wakeConfigMissCount.delete(key);
-          if (st.pendingWakeTimer) {
-            clearTimeout(st.pendingWakeTimer);
-            st.pendingWakeTimer = null;
-          }
           cancelReplyCheckV2(key); // AI 已主动设置新的唤醒配置，取消回复检查
           setupSleepTimerV2(key);
           log(`[reserved2] 更新唤醒配置 ${key}: mode=${next.mode} infinite=${next.infinite} sleepUntil=${next.sleepUntil ?? 'null'}`);
@@ -8007,11 +7959,9 @@ async function main() {
           // 权限元数据必须与映射一起删除，否则会永久残留在 sessions.json 里。
           delete state.sessionPolicies[key];
           reverse.delete(oldSessionId);
-          collectors.delete(oldSessionId);
           sendToolSucceededSessions.delete(oldSessionId);
           pendingSendToolCalls.delete(oldSessionId);
-          v2TurnStartAt.delete(oldSessionId);
-          turnLeaseNoted.delete(oldSessionId);
+          dshSessions.forget(oldSessionId);
           toolCallNames.delete(oldSessionId);
           const pe = pending.get(key);
           if (pe) {
@@ -8035,10 +7985,7 @@ async function main() {
           slangSubmitTimes.delete(key);
           cancelSocialTimers(key);
           clearSocialV2Timers(key);
-          pendingWakeKeys.delete(key);
-          wakeConfigUpdatedKeys.delete(key);
-          markReadCalledKeys.delete(key);
-          wakeConfigMissCount.delete(key);
+          releaseWakeDeliveryV2(key);
           forgetAgentToken(key);
           socialV2.conversations.delete(key);
           seenForwardIds.delete(key);
@@ -8106,11 +8053,10 @@ async function main() {
           saveSocialV2State();
           state.sessions = {};
           state.sessionPolicies = {};
+          for (const sessionId of reverse.keys()) dshSessions.forget(sessionId);
           reverse.clear();
-          collectors.clear();
           sendToolSucceededSessions.clear();
           pendingSendToolCalls.clear();
-          v2TurnStartAt.clear();
           toolCallNames.clear();
           saveState();
           try { fs.writeFileSync(ACTIVITY_LOG, ''); } catch {}
@@ -9043,7 +8989,7 @@ async function main() {
     return 'failed';
   }
 
-  async function ensureSession(key) {
+  async function ensureSession(key, { wakeDelivery } = {}) {
     const epoch = sessionEpoch;
     const policy = sessionPolicy(key);
     if (!isSessionAllowedInCurrentMode(key)) throw new Error(`当前模式不允许会话 ${key}`);
@@ -9058,7 +9004,7 @@ async function main() {
         // 必须退役并重建，否则每条消息都会对着一个不存在的会话重试 selectModel。
         if (applied === 'not-found') {
           log(`会话 ${key} 在 DSH 侧已不存在，退役本地映射并在本次调用中重建`);
-          retireSession(key);
+          retireSession(key, { retryUnsubmittedWake: wakeDelivery });
         } else {
           if (epoch !== sessionEpoch || !isCurrentSession(key, existing)) throw new Error('会话创建期间已重置或权限已变化');
           return existing;
@@ -9089,14 +9035,7 @@ async function main() {
       //      群聊模式绝不走这一步：DSH 会给「无 preset 会话」套上默认 preset（standard）。
       for (const withPreset of strictPreset ? [true] : [true, false]) {
         try {
-          const wsValue = unwrap(await api.workspace.create({ path: dir }), 'workspace.create');
-          if (wsValue.created && cfg.workspaceTitle) {
-            await api.workspace.rename({ workspaceId: wsValue.workspace.workspaceId, title: cfg.workspaceTitle });
-          }
-          const params = { workspaceId: wsValue.workspace.workspaceId };
-          if (withPreset && preset) params.agentPreset = preset;
-          const value = unwrap(await api.sessions.create(params), 'session.create');
-          sessionId = value.sessionId;
+          sessionId = await dshSessions.create({ cwd: dir, preset: withPreset ? preset : null, title: cfg.workspaceTitle });
           if (withPreset && preset) {
             log(`会话 ${key} 已挂载 preset ${preset}`);
           } else if (preset) {
@@ -9111,7 +9050,6 @@ async function main() {
         throw new Error(`无法为 ${key} 创建 DSH 会话（模式 ${modeFor(key)}，preset ${preset ?? '无'}）：${lastError?.message ?? '未知原因'}。已拒绝退化为 DSH 默认 preset 会话——那会把本地工具暴露给 QQ 群。`);
       }
       // 新版 DSH 事件流需要显式 follow 该会话，否则收不到 turn 事件。
-      api.events.follow(sessionId);
       // reset/清空工作区期间创建完成：丢弃，防止旧会话复活
       if (epoch !== sessionEpoch || policy !== sessionPolicy(key) || !isSessionAllowedInCurrentMode(key)) {
         log(`会话创建期间发生 reset，丢弃 ${key} 的新会话（${sessionId}）`);
@@ -9121,6 +9059,7 @@ async function main() {
       state.sessions[key] = sessionId;
       state.sessionPolicies[key] = policy;
       reverse.set(sessionId, key);
+      dshSessions.follow(sessionId);
       saveState();
       await ensureChatModel(sessionId);
       if (epoch !== sessionEpoch || !isCurrentSession(key, sessionId)) {
@@ -9928,26 +9867,27 @@ async function main() {
     if (opts.policy && opts.policy !== sessionPolicy(key)) return { ok: false, error: '排队期间会话策略已变化' };
     // Recheck queued wakes at dispatch time: no model call while paused/disabled
     // and no reserved2 prompt leaking into an ordinary chat after a mode switch.
-    const wakeBlocked = () => opts.wakeReason && (modeFor(key) !== 'reserved2' || socialV2.paused || cfg.socialV2?.enabled === false);
+    const wakeBlocked = () => opts.wakeReason && (modeFor(key) !== 'reserved2' || socialV2.paused || cfg.socialV2?.enabled === false
+      || (opts.wakeDelivery && wakeDeliveries.get(key) !== opts.wakeDelivery));
     const skipWake = () => {
-      pendingWakeKeys.delete(key);
-      disarmPendingWakeLease(key);
+      if (opts.wakeDelivery) releaseWakeDeliveryV2(key, opts.wakeDelivery);
       return { ok: true, skipped: true };
     };
     if (wakeBlocked()) return skipWake();
     if (!dshReady) {
       const items = queued.get(key) ?? [];
       if (items.length >= QUEUE_MAX) {
-        items.shift();
+        const dropped = items.shift();
+        failWakeDeliveryV2(key, dropped?.wakeDelivery);
         log(`队列满（${QUEUE_MAX}），丢弃最旧消息 (${key})`);
       }
-      items.push({ promptText, farewell: !!opts.farewell, silent: !!opts.silent, media: opts.media ?? [], wakeReason: opts.wakeReason, policy: opts.policy ?? (routing() ? sessionPolicy(key) : undefined) });
+      items.push({ promptText, farewell: !!opts.farewell, silent: !!opts.silent, media: opts.media ?? [], wakeReason: opts.wakeReason, wakeDelivery: opts.wakeDelivery, policy: opts.policy ?? (routing() ? sessionPolicy(key) : undefined) });
       queued.set(key, items);
       return { ok: true, queued: true };
     }
     let sessionId;
     try {
-      sessionId = await ensureSession(key);
+      sessionId = await ensureSession(key, { wakeDelivery: opts.wakeDelivery });
     } catch (error) {
       if (String(error?.message ?? error).includes('会话创建期间已重置')) {
         enqueueForRetry(key, promptText, opts);
@@ -10045,22 +9985,31 @@ async function main() {
     });
     // 媒体解析成功后再标记退场，避免解析异常时残留退场标记。
     if (!isCurrentSession(key, sessionId)) throw new Error('投递前会话已重置或权限已变化');
+    if (wakeBlocked()) return skipWake();
     if (opts.farewell) social.exitingSessions.add(sessionId);
+    if (opts.wakeDelivery) opts.wakeDelivery.sessionId = sessionId;
     let accepted;
     try {
-      accepted = await api.sessions.prompt({ sessionId, mode: 'queue', content });
+      accepted = await dshSessions.submit(sessionId, content);
     } catch (error) {
       if (opts.farewell) social.exitingSessions.delete(sessionId);
+      if (opts.wakeDelivery && wakeDeliveries.get(key) === opts.wakeDelivery) {
+        // A lost RPC reply does not prove the prompt was rejected. Hold the
+        // lease for DSH events before scheduling further work for this scope.
+        log(`[reserved2] 唤醒投递结果未知，等待 DSH 事件确认 ${key}`);
+        return { ok: true, uncertain: true };
+      }
       throw error;
     }
     if (!isCurrentSession(key, sessionId)) return { ok: false, error: '投递完成时会话已失效' };
-    if (!accepted.result.ok) {
+    if (!accepted.accepted) {
       if (opts.farewell) social.exitingSessions.delete(sessionId);
-      const errText = `${accepted.result.error.code}: ${accepted.result.error.message}`;
+      const errText = `${accepted.code}: ${accepted.message}`;
       const safeErrText = shouldAuditKey(key) && SENSITIVE_RE.test(errText) ? '（含敏感信息，已隐藏）' : errText;
       if (!opts.silent) await sendToQQ(key, `⚠️ 消息未被接受：${safeErrText}`);
       return { ok: false, error: safeErrText };
     }
+    if (opts.wakeDelivery) opts.wakeDelivery.accepted = true;
     if (workingPacket && isCurrentSession(key, sessionId) && wakeState.agentToken === wakeToken) {
       workingMemory.offered(key, workingPacket, observation.sources);
       if (candidateContext?.items?.length) memoryConsolidation.offered(key, candidateContext.items.map(item => item.id));
@@ -10076,10 +10025,10 @@ async function main() {
       // rejected/stale deliveries must not be cleared by an old cursor.
       noteModelMessagesV2(wakeState, [...wakeSnapshot.messages, ...wakeSnapshot.recent]);
     }
-    if (accepted.result.value.command?.text && !opts.silent && modeFor(key) !== 'reserved2') {
+    if (accepted.commandText && !opts.silent && modeFor(key) !== 'reserved2') {
       if (opts.farewell) social.exitingSessions.delete(sessionId);
-      await auditAndSend(key, mdToPlain(accepted.result.value.command.text));
-    } else if (accepted.result.value.command?.text && opts.silent && opts.farewell) {
+      await auditAndSend(key, mdToPlain(accepted.commandText));
+    } else if (accepted.commandText && opts.silent && opts.farewell) {
       social.exitingSessions.delete(sessionId);
     }
     return { ok: true };
@@ -10118,7 +10067,11 @@ async function main() {
       entry.running = false;
       if (promptQueues.get(key) === entry) {
         if (entry.queue.length) processPromptQueue(key);
-        else promptQueues.delete(key);
+        else {
+          promptQueues.delete(key);
+          const st = socialV2.conversations.get(key);
+          if (st?.pendingWakeReasons?.length && !isConversationBusyV2(key, st)) replayPendingWakeReasonsV2(key);
+        }
       }
     }
   }
@@ -11123,7 +11076,7 @@ async function main() {
         + '【按需上下文】先用 qq_get_unread_messages 读取新消息并保留 readThroughSeq；已有消息无需重复查。'
         + '角色卡随每轮输入和读消息/等待工具响应持续提供，以最新role版本为准；首次进入或需要刷新工具协议时用 qq_get_prompt，无需为相同人设重复获取。'
         + '确有需要才用 qq_context_query：memory 查询相关话题或 member 指定人物印象；slang 查询不懂的原词；history 查询相关旧消息。不要例行拉取全部资料。'
-        + '回复、等待与收尾遵循预设协议；只确认已处理的消息水位。';
+        + '可以直接结束本轮，桥接按现有配置调度；只确认已处理的消息水位。';
     }
     const memoryLine = ''; // Memory content is obtained only through the provider interface.
     const participationText = formatParticipationV2(st, key);
@@ -11133,10 +11086,9 @@ async function main() {
     const stickerLine = stickerCfg.enabled !== false && stickerCfg.includeInPrompt !== false
       ? `${buildStickerStrategyHint()}\n${buildStickerContext(stickerEntries, stickerCfg.promptMaxStickers ?? 8)}\n\n`
       : '';
-    const preSleepMs = Math.max(0, Number(cfg.socialV2?.wake?.preSleepWaitMs) || 300000);
     const replyTiming = replyTimingV2(st);
     const replyLine = `【首回复节奏】先处理已有消息，完整的问题及时回答。需要确认对方是否继续补充时，用 qq_wait_for_messages(purpose="reply", quietMs=${replyTiming.quietMs})；从最后来信计时，合批和读提示词的耗时也算，目前还差约 ${Math.ceil(replyTiming.remainingQuietMs / 1000)} 秒静默。已安静够久可直接回，工具也会立即返回并补上思考期间的新消息。只有明确没说完、你确实要等下文时，才用普通 messages 长等待。\n\n`;
-    const preSleepLine = `【沉睡前强制等待】这是决定潜水收尾时的步骤，不是首回复的前置条件。除非对方明确说“不聊了/晚安/下了/拜拜”等结束语，否则每次设置潜水/下一次唤醒前，必须先调用 qq_wait_for_messages(timeoutMs=${preSleepMs}) 完成一次沉睡前观察；回复前 purpose="reply" 的短静默不能代替这次完整观察。若 ${Math.round(preSleepMs / 60000)} 分钟内没人说话，返回 preSleepWaitSatisfied=true，可以设置下一次唤醒并沉睡；若期间有人发新消息，先查看返回的 newMessages——判断不需要你参与就可以直接沉睡，若你选择参与回复，则下次想睡时需要重新等待观察窗口。如果返回里带 preSleepWaitRemainingMs，就按剩余时间继续等待。\n\n`;
+    const preSleepLine = '【回合结束】桥接按现有唤醒配置继续调度。普通观察或回复后可直接结束；确认已处理消息时只传已展示的水位。确实需要改潜水配置且工具返回 preSleepWaitRemainingMs 时，可按剩余时间观察，或保留现有配置。\n\n';
     const lastMsg = [...(Array.isArray(st.recentMessages) ? st.recentMessages : [])].reverse().find((m) => m && !m.isSelf);
     const lastAiMin = st.lastAiReplyAt ? Math.max(0, Math.round((Date.now() - Number(st.lastAiReplyAt)) / 60000)) : null;
     const statusBits = [`未读 ${(st.unread || []).length} 条`];
@@ -11165,13 +11117,13 @@ async function main() {
     const initialPromptLine = initialPromptText ? `${initialPromptText}\n\n` : '';
     const base = roleLine + identityLine + tokenLine + initialPromptLine + antiAiLine + stickerLine + replyLine + statusLine + wakeLine + memoryLine + participationLine + preSleepLine;
     if (reason === 'bootstrap') {
-      return `${base}【引导唤醒】你已接入 QQ 会话 ${key}。\n当前是二代仿真模式：你的文本输出不会自动发送到 QQ，所有发言必须通过工具完成。\n请先调用 qq_get_prompt 查看角色、推荐值、可用工具和状态；有待回应的消息先按首回复节奏处理，最后才用 qq_set_wake_config 设置你希望如何被唤醒。`;
+      return `${base}【引导唤醒】你已接入 QQ 会话 ${key}。\n当前是二代仿真模式：你的文本输出不会自动发送到 QQ，所有发言必须通过工具完成。\n请先调用 qq_get_prompt 查看角色、推荐值、可用工具和状态；有待回应的消息先按首回复节奏处理，桥接会沿用现有唤醒配置。`;
     }
     if (reason === 'timeout') {
       return `${base}【唤醒】${key}\n原因：你设置的有限潜水时间已到；在你规定的时间内没有任何一项条件被触发，只是因为时间到了所以你被唤醒。\n你可以查看消息，或继续设置新的唤醒条件。`;
     }
     if (reason === 'replyCheck') {
-      return `${base}【回复检查】${key}\n原因：你刚刚发送过消息，现在回来检查是否有人回复。\n已有回复时先看消息，需要短静默就用 qq_wait_for_messages(purpose="reply") 判断对方是否说完；如果没人回你，不用硬补一句，但也不要立刻潜水——先调用 qq_wait_for_messages(timeoutMs=${preSleepMs}) 完成沉睡前观察：没人说话可收尾；有人说话则查看 newMessages，不需要你参与也可直接收尾（qq_mark_read 或 qq_set_wake_config）。`;
+      return `${base}【回复检查】${key}\n原因：你刚刚发送过消息，现在回来检查是否有人回复。\n已有回复时先看消息，需要短静默就用 qq_wait_for_messages(purpose="reply") 判断对方是否说完；暂时没有回复时可以直接结束。`;
     }
     if (reason === 'proactiveCheck') {
       return `${base}【主动机会】${key}\n原因：群里安静了一段时间，可检查是否有合适话题，但这不是发言要求。\n已经有具体想法且不会打断别人时可以少量分享；没有自然内容就安静观察或收尾，不例行搜索话题、不为了活跃而追问、不把别人已结束的话题硬拉回来。`;
@@ -11179,17 +11131,7 @@ async function main() {
     if (reason === 'poke') {
       return `${base}【唤醒】${key}\n原因：有人拍了一拍（可能拍了你，也可能拍了别人）。\n先看事件里的实际对象：拍你时可以自然回应；拍别人默认观察，不误认为在叫你，不为此自动插话或回拍。不想接就安静收尾（qq_mark_read 或 qq_set_wake_config）。`;
     }
-    return `${base}【唤醒】${key}\n原因：${reason}\n【行动前】先判断谁在对谁说话，是否明确找你、确实延续与你的交流，或有适合补充的开放话题。群聊热闹、出现问号或提到你不代表在邀请你；明确对他人说的话默认观察。\n【引用：只在必要时用】回较早消息或容易混淆对象时使用 qq_reply 或 replyToMessageId；不要把别人的引用问答当成对你的提问。\n你可以读取获准的上下文后决定参与或安静观察；收尾按原有观察窗口和已读水位协议执行。`;
-  }
-
-  function buildWakeReminderPromptV2(key) {
-    const roleState = readRoleState();
-    const roleLine = roleState.role ? `【当前角色】${roleState.role}（完整角色卡请调用 qq_get_prompt 查看）\n\n` : '';
-    const identityLine = selfIdentityTextV2();
-    const st = getSocialV2State(key);
-    const tokenLine = `【会话令牌】${st.agentToken}（调用二代状态工具时请在参数中带上此令牌）\n\n`;
-    const preSleepMs = Math.max(0, Number(cfg.socialV2?.wake?.preSleepWaitMs) || 300000);
-    return `${roleLine}${identityLine}${tokenLine}【提醒】你还没有完成回合收尾。请调用 qq_set_wake_config 设置下一次唤醒条件（例如继续潜水多久、@/名字/关键词/提问/概率/指定成员等），或者调用 qq_mark_read 表示你看过且决定不接。这是为了防止你忘记收尾后进入“永眠”。注意：设置潜水前先用 qq_wait_for_messages(timeoutMs=${preSleepMs}) 完成沉睡前观察；等待期间有人说话时查看 newMessages，判断不需要你参与即可收尾。`;
+    return `${base}【唤醒】${key}\n原因：${reason}\n【行动前】先判断谁在对谁说话，是否明确找你、确实延续与你的交流，或有适合补充的开放话题。群聊热闹、出现问号或提到你不代表在邀请你；明确对他人说的话默认观察。\n【引用：只在必要时用】回较早消息或容易混淆对象时使用 qq_reply 或 replyToMessageId；不要把别人的引用问答当成对你的提问。\n你可以读取获准的上下文后决定参与或安静观察；结束本轮后桥接继续调度；按需确认已处理的水位。`;
   }
 
   async function sendWakePromptV2(key, reason, { bypassRateLimit = false, manual = false } = {}) {
@@ -11217,21 +11159,7 @@ async function main() {
     // 防重入：如果该会话已经有一个 DSH turn 在进行中（AI 正在思考/调用工具），
     // 或已有排队/在途 prompt，则不再投递新的候选唤醒，避免“思维链进行中又塞入一个 question 唤醒”。
     if (isConversationBusyV2(key, st) || st.wakeQuotaWaiting) {
-      if (!Array.isArray(st.pendingWakeReasons)) st.pendingWakeReasons = [];
-      const seq = st.lastUnreadSeq || 0;
-      if (!isTimerWakeReason(reason)) {
-        const priority = { atMention: 4, name: 3, question: 2 };
-        const previous = st.pendingWakeReasons.filter(r => r && !isTimerWakeReason(r.reason));
-        const strongest = previous.reduce((best, r) => (priority[r.reason] || 0) > (priority[best] || 0) ? r.reason : best, reason);
-        st.pendingWakeReasons = st.pendingWakeReasons.filter(r => r && isTimerWakeReason(r.reason));
-        st.pendingWakeReasons.push({ reason: strongest, seq });
-      }
-      if (isTimerWakeReason(reason) && !st.pendingWakeReasons.some((r) => r && r.reason === reason)) {
-        st.pendingWakeReasons.push({ reason, seq });
-        // 有界队列：最多保留 20 条，防止消息洪峰下无限增长。
-        if (st.pendingWakeReasons.length > 20) st.pendingWakeReasons.splice(0, st.pendingWakeReasons.length - 20);
-      }
-      log(`[reserved2] 会话繁忙，暂存唤醒原因 ${key}（${reason}@seq${seq}，原因=${busyReasonV2(key, st)}）`);
+      deferWakeV2(key, st, reason);
       return;
     }
     // 唤醒频率硬限制：超限则**延后重试**，不能直接丢弃。直接 return 的后果：
@@ -11290,26 +11218,19 @@ async function main() {
       saveSocialV2State();
       setupSleepTimerV2(key, { retryDelayMs: 30000 });
     };
+    const wakeDelivery = { rollbackWakeTime, restoreReminder: restoreFiniteSleep };
+    wakeDeliveries.set(key, wakeDelivery);
+    armWakeDeliveryV2(key, wakeDelivery);
     try {
-      pendingWakeKeys.add(key);
-      armPendingWakeLease(key);
-      const result = await deliverPrompt(key, promptText, { wakeReason: reason });
+      const result = await deliverPrompt(key, promptText, { wakeReason: reason, wakeDelivery });
       if (result && result.ok === false) {
-        pendingWakeKeys.delete(key);
-        disarmPendingWakeLease(key);
-        rollbackWakeTime();
-        restoreFiniteSleep();
+        failWakeDeliveryV2(key, wakeDelivery);
         log(`[reserved2] 唤醒投递被拒 ${key}: ${result.error || '未知错误'}`);
       } else if (result && result.queued === true) {
-        // 入队而非真正在途：保留 pendingWakeKeys，等 DSH 恢复后真正投递的 turn/end 再触发收尾保护；
-        // 不能在这里删除，否则补投的唤醒回合会丢失“未设置唤醒配置”的安全兜底。
         log(`[reserved2] 唤醒已入队 ${key}（${reason}），等待 DSH 恢复后补投`);
       }
     } catch (error) {
-      pendingWakeKeys.delete(key);
-      disarmPendingWakeLease(key);
-      rollbackWakeTime();
-      restoreFiniteSleep();
+      failWakeDeliveryV2(key, wakeDelivery);
       log(`[reserved2] 唤醒投递失败 ${key}: ${error?.message ?? error}`);
     }
   }
@@ -11345,39 +11266,27 @@ async function main() {
   function busyReasonV2(key, st) {
     if (st?.wakeQuotaWaiting) return 'quotaWait';
     if (st?.pendingWakeTimer) return 'pendingWakeTimer';
-    if (pendingWakeKeys.has(key)) return 'pendingWakeKey';
+    if (wakeDeliveries.has(key)) return 'pendingWakeKey';
     const q = promptQueues.get(key);
     if (q?.running) return 'promptRunning';
     if (q && q.queue.length > 0) return 'promptQueued';
-    const sid = state.sessions[key];
-    if (sid) {
-      const startedAt = Number(v2TurnStartAt.get(sid));
-      if (Number.isFinite(startedAt) && startedAt > 0 && Date.now() - startedAt < TURN_BUSY_LEASE_MS) return 'turn';
-    }
+    if (hasRecentDshTurn(key)) return 'turn';
     return 'unknown';
+  }
+
+  function hasRecentDshTurn(key) {
+    const active = dshSessions.activeTurn(state.sessions[key]);
+    return !!active && Date.now() - active.startedAt < TURN_BUSY_LEASE_MS;
   }
 
   function isConversationBusyV2(key, st) {
     if (st && st.pendingWakeTimer) return true;
-    if (pendingWakeKeys.has(key)) return true;
+    if (wakeDeliveries.has(key)) return true;
     const q = promptQueues.get(key);
     if (q && (q.running || q.queue.length > 0)) return true;
-    const sid = state.sessions[key];
-    if (!sid) return false;
-    // 回合只按「起始时间 + 租约」判忙，**不再**只看 Map 里有没有键：
-    //   · 有 collector 但没起始时间（杂散事件重建出来的）→ 无法证明还活着，不判忙；
-    //   · 起始时间超过租约（turn/end 丢了 / DSH 重启把回合丢了）→ 不判忙；
-    // collector 保留，所以万一回合其实还活着，它的回复仍会被 flush，只是允许新唤醒排队。
-    const startedAt = Number(v2TurnStartAt.get(sid));
-    const hasTurn = Number.isFinite(startedAt) && startedAt > 0;
-    const collector = collectors.has(sid);
-    if (!hasTurn) return false;
-    if (Date.now() - startedAt < TURN_BUSY_LEASE_MS) return true;
-    if (collector && !turnLeaseNoted.has(sid)) {
-      turnLeaseNoted.add(sid);
-      log(`[reserved2] 回合判忙租约已过期（${sid}，起始 ${Math.round((Date.now() - startedAt) / 60000)} 分钟前），解除忙碌；collector 保留，迟到回复仍会 flush`);
-    }
-    return false;
+    // The DSH adapter retains an open turn for a late terminal event. QQ
+    // scheduling only waits for it within the conversation's own lease.
+    return hasRecentDshTurn(key);
   }
 
   const WAKE_PRIORITY = {
@@ -11411,6 +11320,24 @@ async function main() {
     return ['observation', 'observationContinuation'].includes(reason);
   }
 
+  function deferWakeV2(key, st, reason) {
+    if (!Array.isArray(st.pendingWakeReasons)) st.pendingWakeReasons = [];
+    const seq = st.lastUnreadSeq || 0;
+    if (!isTimerWakeReason(reason)) {
+      const priority = { atMention: 4, name: 3, question: 2 };
+      const previous = st.pendingWakeReasons.filter(r => r && !isTimerWakeReason(r.reason));
+      const strongest = previous.reduce((best, r) => (priority[r.reason] || 0) > (priority[best] || 0) ? r.reason : best, reason);
+      st.pendingWakeReasons = st.pendingWakeReasons.filter(r => r && isTimerWakeReason(r.reason));
+      st.pendingWakeReasons.push({ reason: strongest, seq });
+    }
+    if (isTimerWakeReason(reason) && !st.pendingWakeReasons.some((r) => r && r.reason === reason)) {
+      st.pendingWakeReasons.push({ reason, seq });
+      // 有界队列：最多保留 20 条，防止消息洪峰下无限增长。
+      if (st.pendingWakeReasons.length > 20) st.pendingWakeReasons.splice(0, st.pendingWakeReasons.length - 20);
+    }
+    log(`[reserved2] 会话繁忙，暂存唤醒原因 ${key}（${reason}@seq${seq}，原因=${busyReasonV2(key, st)}）`);
+  }
+
   function scheduleWakeV2(key, reason) {
     if (modeFor(key) !== 'reserved2') return;
     if (cfg.socialV2?.enabled === false) return;
@@ -11432,21 +11359,7 @@ async function main() {
       } else return;
     }
     if (isConversationBusyV2(key, st) || st.wakeQuotaWaiting) {
-      if (!Array.isArray(st.pendingWakeReasons)) st.pendingWakeReasons = [];
-      const seq = st.lastUnreadSeq || 0;
-      if (!isTimerWakeReason(reason)) {
-        const priority = { atMention: 4, name: 3, question: 2 };
-        const previous = st.pendingWakeReasons.filter(r => r && !isTimerWakeReason(r.reason));
-        const strongest = previous.reduce((best, r) => (priority[r.reason] || 0) > (priority[best] || 0) ? r.reason : best, reason);
-        st.pendingWakeReasons = st.pendingWakeReasons.filter(r => r && isTimerWakeReason(r.reason));
-        st.pendingWakeReasons.push({ reason: strongest, seq });
-      }
-      if (isTimerWakeReason(reason) && !st.pendingWakeReasons.some((r) => r && r.reason === reason)) {
-        st.pendingWakeReasons.push({ reason, seq });
-        // 有界队列：最多保留 20 条，防止消息洪峰下无限增长。
-        if (st.pendingWakeReasons.length > 20) st.pendingWakeReasons.splice(0, st.pendingWakeReasons.length - 20);
-      }
-      log(`[reserved2] 会话繁忙，暂存唤醒原因 ${key}（${reason}@seq${seq}，原因=${busyReasonV2(key, st)}）`);
+      deferWakeV2(key, st, reason);
       return;
     }
     cancelReplyCheckV2(key); // 真实唤醒已接管，取消普通回复检查，避免 30s 后再补一刀
@@ -11496,32 +11409,40 @@ async function main() {
       const latest = messages.reduce((a, b) => Number(a.seq) >= Number(b.seq) ? a : b);
       st.pendingWakeReasons = [...st.pendingWakeReasons.filter(r => r && isTimerWakeReason(r.reason)), latest];
     }
-    const item = st.pendingWakeReasons.shift();
-    if (!item || typeof item !== 'object') return null;
-    if (isTimerWakeReason(item.reason)) {
+    let skipped = null;
+    while (st.pendingWakeReasons.length) {
+      const item = st.pendingWakeReasons.shift();
+      if (!item || typeof item !== 'object') continue;
+      if (item.reason === 'proactiveCheck') continue; // 下一次主动机会已有独立计时器
       if (item.reason === 'timeout') {
-        log(`[reserved2] ${key} 补收繁忙期间到期的潜水定时器`);
-        setupSleepTimerV2(key);
-      } else if (item.reason === 'replyCheck') {
+        const deadline = Date.parse(st.wakeConfig?.sleepUntil);
+        if (!st.wakeConfig?.infinite && Number.isFinite(deadline) && deadline <= Date.now()) {
+          log(`[reserved2] ${key} 补收繁忙期间到期的潜水定时器`);
+          setupSleepTimerV2(key);
+          return { reason: item.reason, action: 'timer' };
+        }
+        continue;
+      }
+      if (item.reason === 'replyCheck') {
         log(`[reserved2] ${key} 补排繁忙期间的回复检查`);
         scheduleReplyCheckV2(key);
-      } else if (item.reason === 'proactiveCheck') {
-        // 主动机会有周期性重排，错过一次可接受（也不该在回合结束时立刻补一刀）。
-        log(`[reserved2] ${key} 繁忙期间的主动机会已过期，跳过补发`);
-      } else {
+        if (st.replyCheckTimer) return { reason: item.reason, action: 'timer' };
+        continue;
+      }
+      if (isTimerWakeReason(item.reason)) {
         log(`[reserved2] ${key} 补发繁忙期间积压的唤醒：${item.reason}`);
         scheduleWakeV2(key, item.reason);
+        return { reason: item.reason, action: 'timer' };
       }
-      return { reason: item.reason, action: 'timer' };
+      if (st.unread.some(message => message && Number(message.seq) === Number(item.seq))) {
+        log(`[reserved2] ${key} 补发繁忙期间积压的唤醒：${item.reason}@seq${item.seq}`);
+        scheduleWakeV2(key, item.reason);
+        return { reason: item.reason, action: 'replayed' };
+      }
+      skipped = { reason: item.reason, action: 'skipped' };
+      log(`[reserved2] ${key} 繁忙期间唤醒 ${item.reason}@seq${item.seq} 已被当前回合处理，跳过补发`);
     }
-    const stillRelevant = Array.isArray(st.unread) && st.unread.some((m) => m && Number(m.seq) === Number(item.seq));
-    if (stillRelevant) {
-      log(`[reserved2] ${key} 补发繁忙期间积压的唤醒：${item.reason}@seq${item.seq}`);
-      scheduleWakeV2(key, item.reason);
-      return { reason: item.reason, action: 'replayed' };
-    }
-    log(`[reserved2] ${key} 繁忙期间唤醒 ${item.reason}@seq${item.seq} 已被当前回合处理，跳过补发`);
-    return { reason: item.reason, action: 'skipped' };
+    return skipped;
   }
 
   function setupSleepTimerV2(key, { retryDelayMs = 0 } = {}) {
@@ -11637,10 +11558,7 @@ async function main() {
 
   function clearAllSocialV2Timers() {
     for (const key of socialV2.conversations.keys()) clearSocialV2Timers(key);
-    pendingWakeKeys.clear();
-    wakeConfigUpdatedKeys.clear();
-    markReadCalledKeys.clear();
-    wakeConfigMissCount.clear();
+    clearWakeDeliveriesV2();
     messageMediaStore.clear();
   }
 
@@ -11812,11 +11730,9 @@ async function main() {
           modelAppliedSessions.delete(old);
           delete state.sessionPolicies[key];
           reverse.delete(old);
-          collectors.delete(old);
           sendToolSucceededSessions.delete(old);
           pendingSendToolCalls.delete(old);
-          v2TurnStartAt.delete(old);
-          turnLeaseNoted.delete(old);
+          dshSessions.forget(old);
           toolCallNames.delete(old);
           social.silentTurns.delete(old);
           social.exitingSessions.delete(old);
@@ -11840,10 +11756,7 @@ async function main() {
           slangSubmitTimes.delete(key);
           cancelSocialTimers(key);
           clearSocialV2Timers(key);
-          pendingWakeKeys.delete(key);
-          wakeConfigUpdatedKeys.delete(key);
-          markReadCalledKeys.delete(key);
-          wakeConfigMissCount.delete(key);
+          releaseWakeDeliveryV2(key);
           forgetAgentToken(key);
           socialV2.conversations.delete(key);
           seenForwardIds.delete(key);
@@ -12217,35 +12130,6 @@ async function main() {
 
   // DSH 事件流 → QQ
 
-  /**
-   * 把一条 session/event 喂给该会话的 turn collector，并维护 collectors 的生命周期。
-   *
-   * 两条不变量（都曾被真实故障踩过）：
-   *   ① 只为 turn/start 建 collector —— 任何事件都建的话，一条重连后补发的
-   *      assistant/message 就会留下永不结束的空 collector，而「会话是否繁忙」正是按
-   *      collectors.has() 判断的 ⇒ 这个会话从此再也收不到唤醒；
-   *   ② turn/end 即使没有匹配的 turn/start（重连快照没带上）也要清掉已成空壳的
-   *      collector，否则同样会永久繁忙。
-   */
-  function trackTurnEvent(sessionId, event) {
-    let collector = collectors.get(sessionId);
-    if (!collector && event?.type === 'turn/start') {
-      collector = createTurnCollector();
-      collectors.set(sessionId, collector);
-    }
-    const ended = collector ? collector.push(event) : null;
-    if (ended) {
-      // 回合正常收尾：collector 立刻释放。v2TurnStartAt 留给调用方（无行动判定要用它），
-      // 调用方在 `if (ended)` 分支里用完再删。
-      collectors.delete(sessionId);
-    } else if (event?.type === 'turn/end' && (!collector || collector.size?.() === 0)) {
-      collectors.delete(sessionId);
-      v2TurnStartAt.delete(sessionId);
-      turnLeaseNoted.delete(sessionId);
-    }
-    return { collector, ended };
-  }
-
   function contentRiskDelayV2(st, reason) {
     return reason === 'admin' ? 0 : Math.max(0, (st.contentRisk?.until || 0) - Date.now());
   }
@@ -12274,22 +12158,78 @@ async function main() {
     return true;
   }
 
-  async function pumpMux() {
-    // 事件流重连退避：DSH 侧流被立刻关闭时（例如版本不兼容，见 issue #34），
-    // 固定 3 秒重连会以每分钟 20 行的速度刷屏，真正有用的错误反而被淹没。
-    let retryMs = 3000;
-    let failureStreak = 0;
-    for (;;) {
-      let framesThisStream = 0;
+  function bindWakeTurnV2(key, sessionId, turn) {
+    const delivery = wakeDeliveries.get(key);
+    if (delivery?.sessionId !== sessionId) return;
+    if (delivery.turn !== undefined) {
+      if (turn > delivery.turn) releaseWakeDeliveryV2(key, delivery);
+      return;
+    }
+    delivery.turn = turn;
+    delivery.accepted = true;
+    armWakeDeliveryV2(key, delivery);
+  }
+
+  function restoreConversationTurn(key, sessionId, records) {
+    const previous = dshSessions.activeTurn(sessionId);
+    const { active, finishedThrough, turnEvents } = dshSessions.restore(sessionId, records);
+    const completedWhileDisconnected = previous && previous.turn <= finishedThrough;
+    if (completedWhileDisconnected) {
+      pendingSendToolCalls.delete(sessionId);
+      sendToolSucceededSessions.delete(sessionId);
+      toolCallNames.delete(sessionId);
+      social.exitingSessions.delete(sessionId);
+      const silent = social.silentTurns.get(sessionId);
+      silent?.shift();
+      if (!silent?.length) social.silentTurns.delete(sessionId);
+    }
+    const delivery = wakeDeliveries.get(key);
+    if (delivery?.sessionId === sessionId && delivery.turn <= finishedThrough) {
+      releaseWakeDeliveryV2(key, delivery);
+      const st = socialV2.conversations.get(key);
+      if (st && modeFor(key) === 'reserved2') ensureWakeableV2(st, { key });
+    }
+    if (completedWhileDisconnected && !active && !wakeDeliveries.has(key) && modeFor(key) === 'reserved2') replayPendingWakeReasonsV2(key);
+    if (!active || !turnEvents) return;
+    if (modeFor(key) === 'reserved2') bindWakeTurnV2(key, sessionId, active.turn);
+    // Recovered events can confirm a tool send. They never trigger a send
+    // or log a tool call a second time.
+    const names = toolCallNames.get(sessionId) ?? new Map();
+    const sends = pendingSendToolCalls.get(sessionId) ?? new Set();
+    for (const event of turnEvents) {
+      if (event.type === 'tool/call' && event.data.callId != null) {
+        const id = String(event.data.callId);
+        names.set(id, event.data.name);
+        if (isSendToolName(event.data.name)) sends.add(id);
+      } else if (event.type === 'tool/result' && event.data.message?.source?.callId != null) {
+        const message = event.data.message;
+        const id = String(message.source.callId);
+        names.delete(id);
+        if (sends.delete(id) && message.isError !== true && message.content?.[0]?.isError !== true) {
+          sendToolSucceededSessions.add(sessionId);
+        }
+      }
+    }
+    if (names.size) toolCallNames.set(sessionId, names); else toolCallNames.delete(sessionId);
+    if (sends.size) pendingSendToolCalls.set(sessionId, sends); else pendingSendToolCalls.delete(sessionId);
+  }
+
+  async function pumpMux(signal) {
+    const reportDisconnect = ({ frames, error, failureStreak }) => {
+      if (error) log('事件流中断:', error?.message ?? error);
+      else log(`DSH 事件流已结束（本次收到 ${frames} 帧）`);
+      if (failureStreak === 3) log('⚠️ DSH 事件流连续无数据断开，正在退避重连');
+    };
+    for await (const connection of dshSessions.watch(signal, reportDisconnect)) {
       try {
         log('连接 DSH 事件流…');
-        for await (const envelope of api.events.mux({})) {
-          framesThisStream += 1;
+        for await (const envelope of connection) {
           const frame = envelope.payload;
-          // 会话开场快照：只喂 token 账本。它含**历史** turn/end，绝不能让它们走
-          // session/event 通道 —— 否则桥接会把早已结束的回合当成新回合去发 QQ 回复。
+          // 快照用于记账和恢复回合状态。历史完成事件不会进入 QQ 发送逻辑。
           if (frame.type === 'session/snapshot') {
             recordSessionSnapshot(frame.sessionId, frame.snapshot);
+            const key = reverse.get(frame.sessionId);
+            if (key && isCurrentSession(key, frame.sessionId)) restoreConversationTurn(key, frame.sessionId, frame.snapshot?.records);
             continue;
           }
           if (frame.type === 'session/event') {
@@ -12332,15 +12272,16 @@ async function main() {
             // 追踪当前 turn 是否成功调用过 MCP 发送类工具：
             if (!isCurrentSession(key, frame.sessionId)) continue;
             // 只有“发送成功”才跳过自动转发；如果工具调用失败，仍允许 AI 的文本正常发出。
-            if (frame.event.type === 'turn/start') {
+            const { started, ended } = dshSessions.acceptEvent(frame.sessionId, frame.event);
+            if (started) {
               sendToolSucceededSessions.delete(frame.sessionId);
               pendingSendToolCalls.delete(frame.sessionId);
-              v2TurnStartAt.set(frame.sessionId, Date.now());
+              toolCallNames.delete(frame.sessionId);
               if (modeFor(key) === 'reserved2') {
                 const st = getSocialV2State(key);
-                st.turnInputSeq = st.lastUnreadSeq;
+                  st.turnInputSeq = st.lastUnreadSeq;
+                bindWakeTurnV2(key, frame.sessionId, started.turn);
               }
-              turnLeaseNoted.delete(frame.sessionId);
             }
             if (frame.event.type === 'tool/call') {
               const toolName = String(frame.event.data?.name ?? '');
@@ -12354,7 +12295,7 @@ async function main() {
                     pending = new Set();
                     pendingSendToolCalls.set(frame.sessionId, pending);
                   }
-                  pending.add(callId);
+                  pending.add(String(callId));
                 }
                 let nameMap = toolCallNames.get(frame.sessionId);
                 if (!nameMap) {
@@ -12382,8 +12323,8 @@ async function main() {
               if (callId != null) {
                 toolCallNames.get(frame.sessionId)?.delete(String(callId));
                 const pending = pendingSendToolCalls.get(frame.sessionId);
-                if (pending?.has(callId)) {
-                  pending.delete(callId);
+                if (pending?.has(String(callId))) {
+                  pending.delete(String(callId));
                   if (pending.size === 0) pendingSendToolCalls.delete(frame.sessionId);
                   if (!resultError) {
                     sendToolSucceededSessions.add(frame.sessionId);
@@ -12391,42 +12332,10 @@ async function main() {
                 }
               }
             }
-            // collector 生命周期见 trackTurnEvent()：只为 turn/start 建、空壳 turn/end 即清。
-            const { ended } = trackTurnEvent(frame.sessionId, frame.event);
             if (ended) {
               const contentRisk = recordContentRisk(key, ended, frame.sessionId);
-              // reserved2 无行动兜底：普通唤醒回合若既没发消息、也没 mark_read / set_wake_config，
-              // 则累计 noActionCount；达到阈值后自动重置 WakeConfig，避免 AI 卡死。
-              const silentQueueNow = social.silentTurns.get(frame.sessionId) ?? [];
-              const isSilentTurn = silentQueueNow.length > 0;
-              if (key && modeFor(key) === 'reserved2' && !isSilentTurn && !contentRisk) {
-                const st = getSocialV2State(key);
-                const turnStart = v2TurnStartAt.get(frame.sessionId) ?? 0;
-                const sendToolHit = sendToolSucceededSessions.has(frame.sessionId);
-                // turn/start 丢了（重连后由快照补发的回合）就无从判断「这一轮有没有行动」：
-                // 此时记 miss 会冤枉 AI，连续 3 次就把 AI 自己设的唤醒配置重置成默认值。
-                if (turnStart > 0 || sendToolHit) {
-                  const actionTaken = sendToolHit || (turnStart > 0 && st.lastActionAt >= turnStart);
-                  if (actionTaken) {
-                    st.wakeConfig.noActionCount = 0;
-                  } else {
-                    st.wakeConfig.noActionCount = (st.wakeConfig.noActionCount || 0) + 1;
-                    const limit = Number(cfg.socialV2?.wake?.noActionLimit) || 3;
-                    if (st.wakeConfig.noActionCount >= limit) {
-                      log(`[reserved2] ${key} 连续 ${st.wakeConfig.noActionCount} 次唤醒无行动，重置唤醒配置`);
-                      st.wakeConfig = defaultWakeConfigV2();
-                      st.bootstrapSent = true;
-                      st.wakeConfig.noActionCount = 0;
-                    }
-                  }
-                  saveSocialV2State();
-                } else {
-                  log(`[reserved2] ${key} 回合结束但缺少 turn/start（重连补发），跳过无行动计数`);
-                }
-              }
-              v2TurnStartAt.delete(frame.sessionId);
-              collectors.delete(frame.sessionId);
-              turnLeaseNoted.delete(frame.sessionId);
+              const delivery = wakeDeliveries.get(key);
+              if (delivery?.sessionId === frame.sessionId && delivery.turn === ended.turn) releaseWakeDeliveryV2(key, delivery);
               const sendToolSucceeded = sendToolSucceededSessions.has(frame.sessionId);
               sendToolSucceededSessions.delete(frame.sessionId);
               pendingSendToolCalls.delete(frame.sessionId);
@@ -12439,57 +12348,25 @@ async function main() {
               const silentQueue = social.silentTurns.get(frame.sessionId) ?? [];
               const silentNow = Date.now();
               while (silentQueue.length && silentNow - silentQueue[0].ts > SILENT_TURN_TIMEOUT_MS) silentQueue.shift();
-              if (silentQueue.length > 0) {
-                silentQueue.shift();
-                if (silentQueue.length > 0) social.silentTurns.set(frame.sessionId, silentQueue);
-                else social.silentTurns.delete(frame.sessionId);
+              const silent = !!silentQueue.shift();
+              if (!silentQueue.length) social.silentTurns.delete(frame.sessionId);
+              if (modeFor(key) === 'reserved2') {
+                const st = getSocialV2State(key);
+                if (!contentRisk) {
+                  if (!silent && ended.reason.kind === 'completed') {
+                    const action = sendToolSucceeded || st.lastActionAt >= ended.startedAt;
+                    st.wakeConfig.noActionCount = action ? 0 : (st.wakeConfig.noActionCount || 0) + 1;
+                    saveSocialV2State();
+                  }
+                  ensureWakeableV2(st, { key });
+                  if (!st.sleepTimer && st.wakeConfig.sleepUntil) setupSleepTimerV2(key);
+                }
+                replayPendingWakeReasonsV2(key, { rejectedThrough: contentRisk ? st.turnInputSeq : undefined });
+              }
+              if (silent) {
                 log(`摘要投喂 turn 结束，静默 (${key})`);
                 continue;
               }
-              // reserved2 防遗忘：每次唤醒回合结束时，若 AI 没有调用 qq_set_wake_config 设置下一次唤醒条件，
-              // 则发送提醒；连续未设置达到上限后重置为默认唤醒配置。静默/后台提醒回合已在上方 continue，不触发。
-              if (pendingWakeKeys.has(key)) {
-                pendingWakeKeys.delete(key);
-                disarmPendingWakeLease(key);
-                if (contentRisk) {
-                  wakeConfigUpdatedKeys.delete(key);
-                  markReadCalledKeys.delete(key);
-                  wakeConfigMissCount.delete(key);
-                } else if (wakeConfigUpdatedKeys.has(key) || markReadCalledKeys.has(key)) {
-                  ensureWakeableV2(getSocialV2State(key), { key });
-                  wakeConfigUpdatedKeys.delete(key);
-                  markReadCalledKeys.delete(key);
-                  wakeConfigMissCount.delete(key);
-                } else {
-                  const currentMiss = (wakeConfigMissCount.get(key) ?? 0) + 1;
-                  const maxReminders = Number(cfg.socialV2?.wake?.maxWakeConfigReminders) || 2;
-                  if (currentMiss < maxReminders) {
-                    wakeConfigMissCount.set(key, currentMiss);
-                    pendingWakeKeys.add(key);
-                    armPendingWakeLease(key);
-                    deliverPrompt(key, buildWakeReminderPromptV2(key)).then((result) => {
-                      if (result && result.ok === false) {
-                        pendingWakeKeys.delete(key);
-                        disarmPendingWakeLease(key);
-                      }
-                    }).catch((error) => {
-                      pendingWakeKeys.delete(key);
-                      disarmPendingWakeLease(key);
-                      log(`[reserved2] ${key} 唤醒提醒投递失败: ${error?.message ?? error}`);
-                    });
-                    log(`[reserved2] ${key} 未设置唤醒条件，发送提醒 (${currentMiss}/${maxReminders})`);
-                  } else {
-                    const st = getSocialV2State(key);
-                    if (st.wakeConfig.infinite || !Number.isFinite(Date.parse(st.wakeConfig.sleepUntil))) st.wakeConfig = defaultWakeConfigV2();
-                    else st.wakeConfig.noActionCount = 0;
-                    saveSocialV2State();
-                    log(`[reserved2] ${key} 连续未设置唤醒条件，保留有效定时或恢复默认配置`);
-                  }
-                }
-              }
-              // 繁忙期间被暂存的唤醒原因：当前 turn 结束后补一次（定时器类与消息类语义不同，
-              // 详见 replayPendingWakeReasonsV2 的注释）。
-              replayPendingWakeReasonsV2(key, { rejectedThrough: contentRisk ? socialV2.conversations.get(key)?.turnInputSeq : undefined });
               if (ended.reason.kind === 'completed' && ended.text.trim()) {
                 const plain = mdToPlain(ended.text);
                 // 纯 Markdown/空白输出按“无文本”处理，避免后续 planSocialTimeline 拿空串崩溃。
@@ -12720,42 +12597,9 @@ async function main() {
             log('事件流错误:', frame.error);
           }
         }
-        // 流正常关闭（服务端主动断开）不会抛错。以前这里什么都不打，日志看起来
-        // 就像「连上了、然后又连一次」，完全看不出 DSH 把流关了。
-        log(`DSH 事件流已结束（本次收到 ${framesThisStream} 帧）`);
       } catch (error) {
-        log('事件流中断:', error?.message ?? error);
-      } finally {
-        // WebSocket 正常关闭和异常中断都会走到这里；必须清掉旧 turn 相关状态，
-        // 否则重连后旧 collector/标记残留会导致回复重复累加或误判。
-        collectors.clear(); // 清除旧 turn collector，避免重连后残留导致重复累加
-        social.silentTurns.clear(); // 清除未消费的摘要静默名额，避免重连后吞掉正常回复
-        sendToolSucceededSessions.clear();
-        pendingSendToolCalls.clear();
-        v2TurnStartAt.clear();
-        toolCallNames.clear();
-        pendingWakeKeys.clear();
-        clearAllPendingWakeLeases();
-        social.exitingSessions.clear();
-        wakeConfigUpdatedKeys.clear();
-        markReadCalledKeys.clear();
-        wakeConfigMissCount.clear();
-        // 长轮询（qq_wait_for_messages）的租约也要清：它的 req.on('close') 在事件流
-        // 断开时不一定触发，残留租约会用 429 卡住该会话最长 15 分钟的等待工具。
-        activeWaits.clear();
+        log('处理 DSH 事件失败:', error?.message ?? error);
       }
-      if (framesThisStream > 0) {
-        failureStreak = 0;
-        retryMs = 3000;
-      } else {
-        failureStreak += 1;
-        retryMs = Math.min(30000, retryMs * 2);
-        if (failureStreak === 3) {
-          log('⚠️ 连续多次连上 DSH 事件流后一帧都没收到就断开：多半是 DSH 侧事件流协议/版本不匹配'
-            + '（可在 DSH 里核对版本，或查看 issue #34）。已改为指数退避重连，不再每 3 秒刷屏。');
-        }
-      }
-      await sleep(retryMs);
     }
   }
 

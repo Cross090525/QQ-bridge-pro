@@ -172,21 +172,21 @@ await test('R5 未跟踪的 turn/end 不留下 collector（否则会话永久繁
     const sid = 'fixture-session';
 
     // ① 只有 turn/end（重连快照没带上 turn/start）
-    const orphan = h.trackTurnEvent(sid, { type: 'turn/end', data: { turn: 7, reason: { kind: 'completed' } } });
-    assert.equal(orphan.ended, null);
-    assert.equal(h.collectors.has(sid), false, '孤儿 turn/end 不得留下 collector');
+    const orphan = h.dshSessions.acceptEvent(sid, { type: 'turn/end', data: { turn: 7, reason: { kind: 'completed' } } });
+    assert.equal(orphan.ended, undefined);
+    assert.equal(h.dshSessions.activeTurn(sid), null, '孤儿 turn/end 不得留下活跃回合');
 
     // ② 只有 assistant/message（第一条事件不是 turn/start）
-    h.trackTurnEvent(sid, { type: 'assistant/message', data: { turn: 8, message: { content: [{ type: 'text', text: 'hi' }] } } });
-    assert.equal(h.collectors.has(sid), false, '非 turn/start 的首条事件不得创建 collector');
+    h.dshSessions.acceptEvent(sid, { type: 'assistant/message', data: { turn: 8, message: { content: [{ type: 'text', text: 'hi' }] } } });
+    assert.equal(h.dshSessions.activeTurn(sid), null, '非 turn/start 的首条事件不得建立活跃回合');
 
     // ③ 正常回合仍然要能收集到文本并收尾
-    h.trackTurnEvent(sid, { type: 'turn/start', data: { turn: 9 } });
-    assert.equal(h.collectors.has(sid), true, 'turn/start 必须建立 collector');
-    h.trackTurnEvent(sid, { type: 'assistant/message', data: { turn: 9, message: { content: [{ type: 'text', text: '回复内容' }] } } });
-    const done = h.trackTurnEvent(sid, { type: 'turn/end', data: { turn: 9, reason: { kind: 'completed' } } });
+    h.dshSessions.acceptEvent(sid, { type: 'turn/start', data: { turn: 9 } });
+    assert.equal(h.dshSessions.activeTurn(sid)?.turn, 9, 'turn/start 必须建立活跃回合');
+    h.dshSessions.acceptEvent(sid, { type: 'assistant/message', data: { turn: 9, message: { content: [{ type: 'text', text: '回复内容' }] } } });
+    const done = h.dshSessions.acceptEvent(sid, { type: 'turn/end', data: { turn: 9, reason: { kind: 'completed' } } });
     assert.equal(done.ended?.text, '回复内容', '正常回合的文本必须被收集');
-    assert.equal(h.collectors.has(sid), false, '正常回合结束后 collector 必须清理');
+    assert.equal(h.dshSessions.activeTurn(sid), null, '正常回合结束后必须解锁');
   } finally { await h.close(); }
 });
 
